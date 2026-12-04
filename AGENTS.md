@@ -39,3 +39,11 @@ RAY_FREE_AGE_RELEASE=3 visits), budgeted incremental pass-5 sweeps
 (repl.c) and event-loop idle decay (epoll/kqueue). peachq instead has
 eager MADV_DONTNEED in heap_coalesce (>=2MB blocks) + unconditional
 caller-heap pass 5 — see commit 77e1a85f.
+
+## Env flags added by peachq (not upstream)
+
+- `RAY_FADV_DONTNEED=1` — `posix_fadvise(POSIX_FADV_DONTNEED)` each range read
+  via io_local_read (read1/`1:`/read0 file transport) and q_io_read_fd
+  (sequential handle reads). Read-once ETL inputs stop filling the page
+  cache; matters on WSL2 where the guest never feels reclaim pressure.
+  Splayed-column reads (q_io_pread) are NOT covered — those want cache.
