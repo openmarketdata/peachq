@@ -49,6 +49,16 @@
 #define ATTR_QUOTED  0x20  /* -RAY_SYM atom with this flag SET = quoted/literal symbol;
                               CLEAR (default) = name reference, resolved at eval. */
 
+/* Head of the list the parser makes from the [name count] binding of an
+ * indexed `times`: (RAY_TIMES_BIND name count).  The space keeps any
+ * source token from spelling it. */
+#define RAY_TIMES_BIND "times bind"
+
+/* Internal eval flag for RAY_LIST values carried as nested IPC arguments.
+ * The evaluator still runs callable lists normally; this only makes a
+ * non-callable list head fall back to returning the list as data. */
+#define RAY_EVAL_LITERAL_FALLBACK 0x04
+
 /* Function type signatures */
 typedef ray_t* (*ray_unary_fn)(ray_t*);
 typedef ray_t* (*ray_binary_fn)(ray_t*, ray_t*);
@@ -94,6 +104,49 @@ enum {
                        * push handler as a fallback value */
     OP_FORCE,         /* materialize TOS if it is a lazy handle (so a
                        * let-bound local holds a concrete, reusable value) */
+    OP_BINDCAPS,      /* bind the closure's captures to local slots:
+                       * cpool[operand] is an I64 vector of (name, slot)
+                       * pairs; each name is looked up in the closure dict
+                       * and its value stored into the slot (a name the dict
+                       * lacks leaves the slot empty).  The prologue of every
+                       * compiled closure */
+    OP_LOADSELF,      /* push the running lambda (bare `self` as a value) */
+    OP_MKCLOSURE,     /* pop slots (I64), names (SYM), template (LAMBDA):
+                       * push a closure sharing the template's bytecode,
+                       * capturing the current frame's named slots */
+    OP_LOADENVG,      /* push local slot (1 byte) or, when the slot is still
+                       * empty (a `let` that has not run), the global named
+                       * by cpool[2-byte index], as the tree walker would */
+    OP_SCOPE_EVAL,    /* OP_SCOPE_BEGIN for the windows compiled code opens
+                       * around text it hands to the tree walker (eval, a
+                       * dynamic special form, a fn literal): the frame
+                       * binds the locals for that text only, not for what
+                       * it calls, and ends its scope */
+    OP_CALL1R,        /* OP_CALL1 / OP_CALL2 / OP_CALLN, each with an argc   */
+    OP_CALL2R,        /* operand, for a builtin a closure body resolves when */
+    OP_CALLNR,        /* it runs: the fast call while the name holds a builtin
+                       * of that kind, OP_CALLF's general call otherwise */
+    OP_PATHGET,       /* pop a head value; push the dotted name cpool[2-byte
+                       * index] read below it, by the walk the tree walker
+                       * applies past a dotted name's head (ray_env_path_get);
+                       * a name error when it is undefined */
+    OP_TRAPV,         /* OP_TRAP for a handler that is a plain value: the
+                       * trap pushes no error value, which it never reads */
+    OP_JMPFV,         /* OP_JMPF for an `if` condition (two 2-byte signed
+                       * offsets: false, vector).  A boolean vector stays on
+                       * the stack and jumps by the second offset (the form
+                       * chooses per row); any other value is popped and
+                       * tested as OP_JMPF does */
+    OP_IFTREE,        /* operands: 2-byte site index k, 1-byte start, 2-byte
+                       * signed jump.  The last constant of the lambda is a
+                       * list whose entries 2k and 2k+1 are the `if` form's
+                       * AST and the I64 vector of locals to bind; `start` is
+                       * the element of the AST where the chain (condition
+                       * included) begins.  Pop the evaluated condition (a
+                       * boolean vector), run the tree walker's `if` on it
+                       * and the rest of the chain with the locals bound as
+                       * an OP_SCOPE_EVAL window does, push the result and
+                       * jump past the chain */
     OP__COUNT
 };
 
@@ -109,7 +162,25 @@ enum {
  *   data[4] = int32_t n_locals    (number of local slots needed)
  *   data[5] = ray_t* nfo          (source location info, NULL if absent)
  *   data[6] = ray_t* dbg          (debug metadata, NULL if absent)
+ *   data[7] = ray_t* closure      (captured lexical locals, NULL if empty)
+ *   data[8] = ray_t* caprows      (RAY_U8 row flag per capture, or NULL)
+ *   data[9] = uint32_t capq       (serial of the query frame the closure was
+ *                                  made under, 0 if none; never serialized)
+ *   data[10] = uint64_t trusted   (0, or the identity .sys.trust gave the
+ *                                  lambda: a restricted caller may run the
+ *                                  body unrestricted.  Bit 0 says it was
+ *                                  trusted by name.  Kept only through a
+ *                                  journal snapshot, never given to a
+ *                                  closure; see ray_eval_lambda_trust)
  */
+#define LAMBDA_SLOTS 11
+
+/* The slots that hold no reference, and the last one that does.  The free
+ * walk in mem/heap.c drops slots 0 .. LAMBDA_SLOT_CAPROWS but n_locals. */
+#define LAMBDA_SLOT_NLOCALS   4
+#define LAMBDA_SLOT_CAPROWS   8
+#define LAMBDA_SLOT_CAPQ      9
+#define LAMBDA_SLOT_TRUSTED   10
 
 #define RAY_FN_COMPILED  0x40   /* lambda has been compiled to bytecode */
 
@@ -130,12 +201,24 @@ enum {
 #define RAY_FN_Q_LOWER   0x40
 
 #define LAMBDA_PARAMS(lam)    (((ray_t**)ray_data(lam))[0])
-#define LAMBDA_BODY(lam)      (((ray_t**)ray_data(lam))[1])
+#define LAMBDA_BODY(lam)      (((ray_t**)ray_data(lam))[1])   /* not-a-table */
 #define LAMBDA_BC(lam)        (((ray_t**)ray_data(lam))[2])
 #define LAMBDA_CONSTS(lam)    (((ray_t**)ray_data(lam))[3])
-#define LAMBDA_NLOCALS(lam)   (*((int32_t*)&((ray_t**)ray_data(lam))[4]))
+#define LAMBDA_NLOCALS(lam)   (*((int32_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_NLOCALS]))
 #define LAMBDA_NFO(lam)       (((ray_t**)ray_data(lam))[5])
 #define LAMBDA_DBG(lam)       (((ray_t**)ray_data(lam))[6])
+#define LAMBDA_CLOSURE(lam)   (((ray_t**)ray_data(lam))[7])
+#define LAMBDA_CAPROWS(lam)   (((ray_t**)ray_data(lam))[LAMBDA_SLOT_CAPROWS])
+#define LAMBDA_CAPQ(lam)      (*((uint32_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_CAPQ]))
+/* The other half of the capq slot: call_lambda's cached answer to whether
+ * the body names only its parameters and first-order builtins (#1762), with
+ * the global epoch it holds for; 0 when not known.  Never serialized. */
+#define LAMBDA_QPLAIN(lam)    (*((uint32_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_CAPQ] + 1))
+/* The other half of the n_locals slot: the tag of the query table the body's
+ * names were last checked against for LAMBDA_QPLAIN, and the answer; 0 when
+ * not known.  Never serialized. */
+#define LAMBDA_QTBL(lam)      (*((uint32_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_NLOCALS] + 1))
+#define LAMBDA_TRUSTED(lam)   (*((uint64_t*)&((ray_t**)ray_data(lam))[LAMBDA_SLOT_TRUSTED]))
 
 #define LAMBDA_IS_COMPILED(lam) ((lam)->attrs & RAY_FN_COMPILED)
 
@@ -164,6 +247,7 @@ typedef struct {
     int32_t  scope_depth; /* env scope depth at trap point — an error inside
                            * an OP_SCOPE_BEGIN..END window must unwind the
                            * materialized frame(s) before the handler runs */
+    bool     value;     /* armed by OP_TRAPV: push no error value */
 } vm_trap_t;
 
 #define VM_TRAP_SIZE 16
@@ -175,6 +259,7 @@ typedef struct {
     ray_t    *fn;                    /* current lambda */
     int32_t  tp;                    /* trap stack pointer */
     ray_t    *ps[VM_STACK_SIZE];     /* program stack */
+    uint8_t  rows[VM_STACK_SIZE];    /* ps[i] is derived from query rows */
     vm_ctx_t rs[VM_STACK_SIZE];     /* return stack */
     vm_trap_t ts[VM_TRAP_SIZE];     /* trap frames */
 } ray_exec_t;
@@ -190,9 +275,31 @@ ray_t* ray_eval(ray_t* obj);
 
 /* Parse + eval convenience. */
 ray_t* ray_eval_str(const char* source);
+/* As ray_eval_str, and *source_out (when given) is a reference to the
+ * source object made for `source` (its nfo's text), owned by the caller,
+ * or NULL: the object every frame recorded from this text holds, so a
+ * caller can tell those frames by identity (ray_error_reply_trace). */
+ray_t* ray_eval_str_source(const char* source, ray_t** source_out);
 
 /* Compile a lambda's body to bytecode. Called lazily on first invocation. */
 void ray_compile(ray_t* lambda);
+/* ray_compile for a lambda with nothing captured, also handing back the
+ * bindings its code depends on (see compile.c). */
+bool ray_compile_definition(ray_t* lambda, ray_t** deps);
+/* The most bytes a literal's text may hold for the template table to keep
+ * it (eval.c), and where the compiler's weight count may stop. */
+#define RAY_CLOSURE_TMPL_MAX_BYTES ((int64_t)64 * 1024)
+/* The capture names a closure's body can reach (its dict keys the body
+ * mentions; all of them under eval/resolve), as a SYM vector or NULL. */
+ray_t* ray_closure_capture_names(ray_t* lambda);
+ray_t* ray_closure_mentioned_syms(ray_t* body, bool* dynamic, int64_t* weight);
+ray_t* ray_closure_names_from(ray_t* closure, ray_t* mentioned, bool dynamic);
+/* The closure dict shape the compiled capture binding assumes: NULL, or SYM
+ * keys with a LIST of values of the same length. */
+bool   ray_closure_shape_ok(ray_t* closure);
+/* Compile `lambda` with `capnames` bound as locals ahead of the body; false
+ * when the body cannot be compiled. */
+bool   ray_compile_with_captures(ray_t* lambda, ray_t* capnames, bool closure_body);
 
 /* Reset compiler cached state (call from ray_lang_destroy). */
 void ray_compile_reset(void);
@@ -246,8 +353,15 @@ void ray_set_load_rayfall_ns(bool on);
 void ray_eval_request_interrupt(void);
 void ray_eval_clear_interrupt(void);
 int  ray_eval_is_interrupted(void);
+/* Depth of the evaluation in progress on this thread: 0 between statements. */
+int  ray_eval_depth(void);
 
 /* Return the current eval context's nfo (source location) object, or NULL. */
+/* A top-level request has ended and released its parsed text: sweep the
+ * closure templates its literals made (a no-op inside an evaluation, or
+ * when the request made none).  Every entry point that parses and
+ * evaluates text, or evaluates a received object, calls it. */
+void   ray_eval_request_end(void);
 ray_t* ray_eval_get_nfo(void);
 void   ray_eval_set_nfo(ray_t* nfo);
 
@@ -255,9 +369,28 @@ void   ray_eval_set_nfo(ray_t* nfo);
  * a VM error propagates without a trap.  Cleared at the start of ray_eval_str. */
 ray_t* ray_get_error_trace(void);
 void   ray_clear_error_trace(void);
+/* Drop the keys vector a caught error's frame dicts share (one per thread,
+ * see try_frame_keys): before the thread's heap is handed on or torn down. */
+void   ray_try_trace_keys_clear(void);
+/* The frames a server sends back with the error its request raised: from
+ * the error trace, as a `try` handler gets them; under restricted only
+ * those whose source is `own` (the object ray_eval_str_source made for the
+ * request's text, compared by identity; NULL when it was no text), the
+ * rest one {hidden: n}.  Owned, or NULL when there is no frame. */
+ray_t* ray_error_reply_trace(ray_t* own, bool restricted);
+
+/* Pending uncaught (raise x) value.  ray_raise_clear drops it — call at each
+ * top-level evaluation boundary (ray_eval_str does).  ray_raise_render
+ * writes a bounded rendering into buf for an error printer; false when no
+ * raise is pending. */
+void   ray_raise_clear(void);
+bool   ray_raise_render(char* buf, size_t cap);
 
 /* Restricted mode: when true, builtins with RAY_FN_RESTRICTED are blocked. */
 void ray_eval_set_restricted(bool on);
+/* update, delete, insert, upsert: under -U refused only when the target
+ * names a binding; the value spelling runs (#1878). */
+bool ray_fn_restricted_named(const ray_t* fn);
 bool ray_eval_get_restricted(void);
 /* Blocked mode (-b, reval): no update of a global or a file; the q layer enforces it. */
 void ray_eval_set_blocked(bool on);
@@ -291,8 +424,13 @@ ray_t* ray_gt_fn(ray_t* a, ray_t* b);
 ray_t* ray_lt_fn(ray_t* a, ray_t* b);
 ray_t* ray_gte_fn(ray_t* a, ray_t* b);
 ray_t* ray_lte_fn(ray_t* a, ray_t* b);
+ray_t* ray_min2_fn(ray_t* a, ray_t* b);
+ray_t* ray_max2_fn(ray_t* a, ray_t* b);
 ray_t* ray_eq_fn(ray_t* a, ray_t* b);
+ray_t* ray_identical_fn(ray_t* a, ray_t* b);
 ray_t* ray_neq_fn(ray_t* a, ray_t* b);
+/* In a query, a SYM against a string atom by the symbol it spells (#1936); NULL otherwise */
+ray_t* ray_cmp_sym_text(uint16_t op, ray_t* a, ray_t* b);
 
 /* Lesser/Greater of two atoms: returns the WINNING OPERAND, owned, keeping that
  * operand's type — any result-tag promotion is the caller's.  Errors propagate
@@ -310,6 +448,9 @@ ray_t* ray_neg_fn(ray_t* x);
 
 /* Aggregation */
 ray_t* ray_sum_fn(ray_t* x);
+ray_t* ray_prod_fn(ray_t* x);
+ray_t* ray_all_fn(ray_t* x);
+ray_t* ray_any_fn(ray_t* x);
 ray_t* ray_count_fn(ray_t* x);
 ray_t* ray_avg_fn(ray_t* x);
 ray_t* ray_min_fn(ray_t* x);
@@ -318,27 +459,51 @@ ray_t* ray_agg_runs(ray_unary_fn f, ray_t* x, const int64_t* lens, int64_t n);  
 ray_t* ray_first_fn(ray_t* x);
 ray_t* ray_last_fn(ray_t* x);
 ray_t* ray_med_fn(ray_t* x);
+ray_t* ray_mode_fn(ray_t* x);
+ray_t* ray_quantile_fn(ray_t* x, ray_t* q);
+ray_t* ray_percentile_fn(ray_t* x, ray_t* p);
+ray_t* ray_quantile_prob_arg(ray_t* q_obj, double scale, const char* name,
+                             double* out_q);
 ray_t* ray_dev_fn(ray_t* x);
 ray_t* ray_stddev_fn(ray_t* x);
 ray_t* ray_stddev_pop_fn(ray_t* x);
 ray_t* ray_var_fn(ray_t* x);
 ray_t* ray_var_pop_fn(ray_t* x);
+ray_t* ray_cov_fn(ray_t* x, ray_t* y);
+ray_t* ray_scov_fn(ray_t* x, ray_t* y);
+ray_t* ray_wsum_fn(ray_t* x, ray_t* y);
+ray_t* ray_wavg_fn(ray_t* x, ray_t* y);
 
 /* Higher-order */
 ray_t* ray_map_fn(ray_t** args, int64_t n);
 ray_t* ray_pmap_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_fn(ray_t** args, int64_t n);
 ray_t* ray_scan_fn(ray_t** args, int64_t n);
+ray_t* ray_prior_fn(ray_t** args, int64_t n);
 ray_t* ray_filter_fn(ray_t* vec, ray_t* mask);
 ray_t* ray_apply_fn(ray_t** args, int64_t n);
 
 /* Collection */
 ray_t* ray_distinct_fn(ray_t* x);
 ray_t* ray_in_fn(ray_t* val, ray_t* vec);
+#ifdef DEBUG
+void   ray_in_guid_test_fail_alloc(int64_t nth);   /* tests: fail the nth guid `in` or `find` scratch allocation (0 = off) */
+#endif
+ray_t* ray_in_eval_fn(ray_t* val, ray_t* vec);
+/* Query text concat; str_out: a STR atom operand is a STR column's cell.
+ * rows_mask bit 0 / bit 1: a / b is a column's cell, so a null one is the
+ * empty text the vector kernel sees, not the null literal that nulls the
+ * result. */
+ray_t* ray_concat_text_fn(ray_t* a, ray_t* b, bool str_out);
+ray_t* ray_not_in_fn(ray_t* val, ray_t* vec);
 ray_t* ray_except_fn(ray_t* vec1, ray_t* vec2);
 ray_t* ray_union_fn(ray_t* vec1, ray_t* vec2);
 ray_t* ray_sect_fn(ray_t* vec1, ray_t* vec2);
 ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj);
+ray_t* ray_drop_fn(ray_t* vec, ray_t* n_obj);
+ray_t* ray_rotate_fn(ray_t* vec, ray_t* n_obj);
+ray_t* ray_cut_fn(ray_t* vec, ray_t* idxs);
+ray_t* ray_cross_fn(ray_t* a, ray_t* b);
 ray_t* ray_at_fn(ray_t* vec, ray_t* idx);
 ray_t* ray_find_fn(ray_t* vec, ray_t* val);
 /* Find over rows.  dom: k columns of one length; probe: k columns of length m or 1 (broadcast).  ray_find_rows_fn:
@@ -354,6 +519,24 @@ ray_t* ray_find_rows_fn(ray_t* const* dom, ray_t* const* probe, int64_t k, int64
 ray_t* ray_find_rows_class_fn(ray_t* const* dom, ray_t* const* probe, int64_t k, int64_t m, ray_cell_eq_t eq);
 ray_t* ray_til_fn(ray_t* x);
 ray_t* ray_reverse_fn(ray_t* x);
+ray_t* ray_lag_fn(ray_t* x);
+ray_t* ray_lead_fn(ray_t* x);
+ray_t* ray_deltas_fn(ray_t* x);
+ray_t* ray_ratios_fn(ray_t* x);
+ray_t* ray_fills_fn(ray_t* x);
+ray_t* ray_sums_fn(ray_t* x);
+ray_t* ray_avgs_fn(ray_t* x);
+ray_t* ray_mins_fn(ray_t* x);
+ray_t* ray_maxs_fn(ray_t* x);
+ray_t* ray_prds_fn(ray_t* x);
+ray_t* ray_differ_fn(ray_t* x);
+ray_t* ray_msum_fn(ray_t* n, ray_t* x);
+ray_t* ray_mavg_fn(ray_t* n, ray_t* x);
+ray_t* ray_mmin_fn(ray_t* n, ray_t* x);
+ray_t* ray_mmax_fn(ray_t* n, ray_t* x);
+ray_t* ray_mcount_fn(ray_t* n, ray_t* x);
+ray_t* ray_mvar_fn(ray_t* n, ray_t* x);
+ray_t* ray_mdev_fn(ray_t* n, ray_t* x);
 
 /* Table construction */
 ray_t* ray_list_fn(ray_t** args, int64_t n);
@@ -372,13 +555,16 @@ ray_t* ray_xbar_fn(ray_t* col, ray_t* bucket);
 /* Joins */
 ray_t* ray_left_join_fn(ray_t** args, int64_t n);
 ray_t* ray_inner_join_fn(ray_t** args, int64_t n);
+ray_t* ray_full_join_fn(ray_t** args, int64_t n);
 ray_t* ray_window_join_fn(ray_t** args, int64_t n);
 ray_t* ray_window_join1_fn(ray_t** args, int64_t n);
 
 /* I/O */
 ray_t* ray_println_fn(ray_t** args, int64_t n);
 ray_t* ray_read_file_fn(ray_t* path_obj);
+ray_t* ray_read_bytes_fn(ray_t* path_obj);
 ray_t* ray_write_file_fn(ray_t* path_obj, ray_t* content);
+ray_t* ray_write_bytes_fn(ray_t* path_obj, ray_t* content);
 
 /* Cast and type */
 ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val);
@@ -388,10 +574,41 @@ ray_t* ray_type_fn(ray_t* val);
 ray_t* ray_set_fn(ray_t* name_obj, ray_t* val_expr);
 ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr);
 ray_t* ray_cond_fn(ray_t** args, int64_t n);
+/* The elementwise `if`: the boolean vector `mask` picks per row between two
+ * evaluated, materialized arms; none is consumed. */
+ray_t* ray_cond_rows(ray_t* mask, ray_t* then_v, ray_t* else_v);
+
+/* Does the builtin `fn`, called with `nargs` arguments as the evaluator
+ * dispatches it, map argument `pos` (from 1, any position) element by
+ * element: one value per element, element j from element j alone?  The
+ * single source of a query's row shape (#1462). */
+bool ray_fn_row_arg(ray_t* fn, int64_t nargs, int64_t pos);
+
+/* The argument count the row-shape record above describes a builtin at:
+ * 1 for a unary builtin, 2 for a binary one, 2 for and / or / if (their
+ * two-operand form), a declared variadic builtin's own count (substr 3);
+ * 0 for a variadic builtin the record does not cover, and for anything
+ * that is not a builtin.  .repl.signature's `elementwise` (#1744). */
+int64_t ray_fn_row_arity(ray_t* fn);
+/* Does it map argument `pos` element by element although a query reads it
+ * whole by decision (lookups, raze, concat)?  The reason in *why. */
+bool ray_fn_row_arg_whole(ray_t* fn, int64_t nargs, int64_t pos, const char** why);
 ray_t* ray_do_fn(ray_t** args, int64_t n);
+ray_t* ray_while_fn(ray_t** args, int64_t n);
+ray_t* ray_times_fn(ray_t** args, int64_t n);
+ray_t* ray_times_norm_fn(ray_t* x);
+ray_t* ray_times_dec_fn(ray_t* x);
+ray_t* ray_times_idx_fn(ray_t* lim, ray_t* ctr);
+bool   ray_times_binding(ray_t* ast, int64_t* name, ray_t** count);
 ray_t* ray_fn(ray_t** args, int64_t n);
 ray_t* ray_raise_fn(ray_t* val);
 ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr);
+ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr);
+uint8_t ray_eval_last_rows(void);
+int8_t ray_eval_rows(void);
+void ray_eval_set_rows(int8_t rows);
+bool   ray_try_handler_is_value(ray_t* handler_expr);
+
 
 /* ── Call-head descriptor (ADR 0002 Option A) ──────────────────────────────
  * peachq commits to one object model: a q parse tree is a `ray_t` whose call

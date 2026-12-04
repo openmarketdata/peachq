@@ -24,9 +24,12 @@
 #ifndef RAY_TERM_H
 #define RAY_TERM_H
 
-#include <rayforce.h>
+#include "core/platform.h"
 
 #if defined(RAY_OS_WINDOWS)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN   /* keep <dlgs.h>/<winsock.h> macros out */
+#endif
 #include <windows.h>
 #include "core/platform.h"
 #define KEYCODE_RETURN '\r'
@@ -56,6 +59,7 @@
 #define KEYCODE_CTRL_N    0x0e
 #define KEYCODE_CTRL_P    0x10
 #define KEYCODE_CTRL_R    0x12
+#define KEYCODE_CTRL_T    0x14
 #define KEYCODE_CTRL_U    0x15
 #define KEYCODE_CTRL_W    0x17
 /* Synthetic: only ever decoded from a modified-arrow CSI or ESC b / ESC f, so
@@ -166,6 +170,7 @@ typedef struct ray_term {
     int32_t  hint_accept;
     /* Multi-source completion candidates */
     const char* comp_items[256];  /* borrowed pointers — valid until next collect */
+    int32_t     comp_sources[256];
     int32_t     comp_count;
     /* Tab-cycle completion state */
     int32_t     comp_cycling;     /* 1 if currently cycling completions */
@@ -284,6 +289,12 @@ void ray_term_install_signals(ray_term_t* term);
 int  ray_term_interrupted(void);
 void ray_term_clear_interrupt(void);
 void ray_term_request_interrupt(void);
+
+/* Read end of a pipe the SIGINT handler writes a byte to (created on first
+ * call; -1 where unsupported), for a poll loop to wake on; and a drain of
+ * the bytes it holds. */
+int  ray_term_sigint_fd(void);
+void ray_term_sigint_drain(void);
 
 /* Temporarily enable ISIG so Ctrl-C generates SIGINT during eval.
  * Call ray_term_eval_end() to restore raw mode after eval returns. */

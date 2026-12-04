@@ -24,7 +24,7 @@
 #ifndef RAY_SOCK_H
 #define RAY_SOCK_H
 
-#include <rayforce.h>
+#include "core/platform.h"
 
 /* ===== Socket Abstraction ===== */
 
@@ -62,6 +62,12 @@ void       ray_sock_shutdown_send(ray_sock_t s);
  * RAY_INVALID_SOCK is returned; a host that does not resolve sets ENXIO. */
 ray_sock_t ray_sock_connect(const char* host, uint16_t port, int timeout_ms);
 int64_t    ray_sock_send(ray_sock_t s, const void* buf, size_t len);
+/* As ray_sock_send, but gives up once the monotonic clock
+ * (ray_time_now_ms) reaches deadline_ms, returning -1 with errno
+ * ETIMEDOUT.  The frame may then be partly written, so the caller must
+ * treat the stream as unusable.  deadline_ms < 0 = no deadline. */
+int64_t    ray_sock_send_until(ray_sock_t s, const void* buf, size_t len,
+                               int64_t deadline_ms);
 int64_t    ray_sock_recv(ray_sock_t s, void* buf, size_t len);
 /* ray_sock_send / ray_sock_recv without the overlay: the plain socket, callable from any thread. */
 int64_t    ray_sock_send_plain(ray_sock_t s, const void* buf, size_t len);
@@ -114,6 +120,36 @@ int64_t    ray_sock_peek(ray_sock_t s, void* buf, size_t len);
 void       ray_sock_set_timeout(ray_sock_t s, int ms);
 void       ray_sock_close(ray_sock_t s);
 ray_err_t  ray_sock_set_nonblocking(ray_sock_t s);
+/* Dead-peer detection for an established TCP connection (#589).
+ * budget_ms > 0 turns on kernel keepalive tuned so that a silent peer is
+ * declared dead about budget_ms after the last thing it sent: the first
+ * probe goes out at budget_ms/2 of idle, then three more at budget_ms/6
+ * (whole seconds, at least 1 each — the kernel's granularity).  Keepalive
+ * only probes while nothing is in flight, so a live peer that is merely
+ * slow to read or to answer is never affected.
+ *
+ * user_timeout additionally bounds how long sent data may stay
+ * unacknowledged (TCP_USER_TIMEOUT on Linux, the nearest equivalent
+ * elsewhere).  That also catches a peer that vanishes with our data in
+ * flight, but it fires on a live peer that stops reading for budget_ms
+ * too (a zero receive window), so it is opt-in only.
+ *
+ * budget_ms <= 0 turns keepalive off.  Best-effort: an option the
+ * platform lacks is skipped.  Returns 0, or -1 if keepalive itself could
+ * not be enabled. */
+int        ray_sock_set_keepalive(ray_sock_t s, int budget_ms, bool user_timeout);
 ray_err_t  ray_sock_set_blocking(ray_sock_t s);
+
+/* ===== Link locality =====
+ * True when the peer is on this machine: AF_UNIX, IPv4 127/8, IPv6 ::1,
+ * or a v4-mapped loopback.  `sa` points at a `struct sockaddr`; it is
+ * taken as void* so this header stays free of <sys/socket.h>.  A short
+ * or NULL address reads as non-local rather than being trusted.
+ *
+ * ray_sock_peer_is_local resolves the peer with getpeername and answers
+ * false when there is none (unconnected socket, bad fd) — an unknown
+ * link must fall back to the conservative default, never to "local". */
+bool ray_sock_addr_is_local(const void* sa, size_t salen);
+bool ray_sock_peer_is_local(ray_sock_t s);
 
 #endif /* RAY_SOCK_H */

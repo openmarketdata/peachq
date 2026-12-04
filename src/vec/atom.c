@@ -35,7 +35,7 @@
 
 ray_t* ray_bool(bool val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_BOOL;
     v->b8 = val ? 1 : 0;
     return v;
@@ -70,7 +70,7 @@ ray_t* ray_charv(const char* p, int64_t n) {
 
 ray_t* ray_i16(int16_t val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_I16;
     v->i16 = val;
     return v;
@@ -78,7 +78,7 @@ ray_t* ray_i16(int16_t val) {
 
 ray_t* ray_i32(int32_t val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_I32;
     v->i32 = val;
     return v;
@@ -86,7 +86,7 @@ ray_t* ray_i32(int32_t val) {
 
 ray_t* ray_i64(int64_t val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_I64;
     v->i64 = val;
     return v;
@@ -94,7 +94,7 @@ ray_t* ray_i64(int64_t val) {
 
 ray_t* ray_f64(double val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_F64;
     v->f64 = val;
     return v;
@@ -106,7 +106,7 @@ ray_t* ray_f64(double val) {
  * box elements through the same atom-construction path used by I32/F64. */
 ray_t* ray_f32(float val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_F32;
     v->f64  = (double)val;
     return v;
@@ -122,6 +122,7 @@ ray_t* ray_str(const char* s, size_t len) {
          * Exactly 7 bytes would fill all of sdata[7] with no NUL terminator,
          * so 7-byte strings fall through to the long-string path. */
         ray_t* v = ray_alloc(0);
+        if (!v) return ray_error("oom", NULL);
         if (RAY_IS_ERR(v)) return v;
         v->type = -RAY_STR;
         v->slen = (uint8_t)len;
@@ -141,9 +142,9 @@ ray_t* ray_str(const char* s, size_t len) {
     ((char*)ray_data(chars))[len] = '\0';
 
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) {
+    if (!v || RAY_IS_ERR(v)) {
         ray_free(chars);
-        return v;
+        return v ? v : ray_error("oom", NULL);
     }
     v->type = -RAY_STR;
     v->obj = chars;
@@ -156,6 +157,7 @@ ray_t* ray_str(const char* s, size_t len) {
 
 ray_t* ray_sym(int64_t id) {
     ray_t* v = ray_alloc(0);
+    if (!v) return ray_error("oom", NULL);
     if (RAY_IS_ERR(v)) return v;
     v->type = -RAY_SYM;
     v->i64 = id;
@@ -180,25 +182,32 @@ ray_t* ray_month(int64_t val) {
     return v;
 }
 
+/* DATE and TIME hold 32 bits, as their vector cells do.  The constructors
+ * take an int64_t, so the result of atom arithmetic or a cast can be out of
+ * range: keep its low 32 bits, sign-extended, so that every reader agrees. */
+static inline int64_t atom_wrap_i32(int64_t val) {
+    return (int64_t)(int32_t)(uint32_t)(uint64_t)val;
+}
+
 ray_t* ray_date(int64_t val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_DATE;
-    v->i64 = val;
+    v->i64 = atom_wrap_i32(val);
     return v;
 }
 
 ray_t* ray_time(int64_t val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_TIME;
-    v->i64 = val;
+    v->i64 = atom_wrap_i32(val);
     return v;
 }
 
 ray_t* ray_timestamp(int64_t val) {
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = -RAY_TIMESTAMP;
     v->i64 = val;
     return v;
@@ -252,7 +261,7 @@ ray_t* ray_typed_null(int8_t type) {
         return v;
     }
     ray_t* v = ray_alloc(0);
-    if (RAY_IS_ERR(v)) return v;
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
     v->type = type;
     switch (type) {
         case -RAY_F64: case -RAY_DATETIME:             v->f64 = NULL_F64; break;

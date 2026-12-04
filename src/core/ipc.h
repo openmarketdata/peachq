@@ -38,8 +38,46 @@
 
 #define RAY_IPC_COMPRESS_THRESHOLD 2000
 
+/* Sentinel threshold: no payload length can exceed it, so a link carrying
+ * it never compresses.  Compression is a sender-side, per-frame decision
+ * signalled by RAY_IPC_FLAG_COMPRESSED, so a link may skip it unilaterally
+ * without any negotiation — a peer on any build still reads the frame. */
+#define RAY_IPC_COMPRESS_NEVER ((size_t)-1)
+
+/* "Not specified": the link decides from peer locality
+ * (ray_ipc_link_threshold).  Never stored on a connection — resolved to a
+ * concrete threshold when the connection is established. */
+#define RAY_IPC_COMPRESS_AUTO  ((size_t)-2)
+
+/* ===== Dead-peer detection (#589) =====
+ *
+ * Outbound connections get kernel keepalive by default, so a peer that
+ * vanishes without closing (suspended host, NAT/firewall that silently
+ * drops the flow) is torn down and `.ipc.on.close` fires, instead of the
+ * connection hanging forever.  See ray_sock_set_keepalive for how the
+ * budget maps onto the socket options.
+ *
+ *   RAY_IPC_KEEPALIVE_AUTO  keepalive at RAY_IPC_KEEPALIVE_DEFAULT_MS, no
+ *                           unacknowledged-data bound
+ *   RAY_IPC_KEEPALIVE_OFF   no keepalive
+ *   n > 0                   keepalive at budget n ms, plus the
+ *                           unacknowledged-data bound (TCP_USER_TIMEOUT) —
+ *                           the caller asked for n, so a peer that stops
+ *                           reading for n ms counts as dead too. */
+#define RAY_IPC_KEEPALIVE_DEFAULT_MS 60000
+#define RAY_IPC_KEEPALIVE_AUTO       0
+#define RAY_IPC_KEEPALIVE_OFF        (-1)
+
+/* Compression policy for one link: loopback and UNIX-domain peers never
+ * compress (no bandwidth to buy with the CPU), everything else keeps the
+ * compiled-in default.  An unknown peer keeps the default. */
+size_t ray_ipc_link_threshold(ray_sock_t fd);
+
 size_t ray_ipc_compress(const uint8_t* src, size_t len,
                         uint8_t* dst, size_t dst_cap);
+/* As ray_ipc_compress, with an explicit threshold instead of the default. */
+size_t ray_ipc_compress_at(const uint8_t* src, size_t len,
+                           uint8_t* dst, size_t dst_cap, size_t threshold);
 size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
                           uint8_t* dst, size_t dst_len);
 
@@ -48,6 +86,56 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
 #define RAY_IPC_MSG_ASYNC  0
 #define RAY_IPC_MSG_SYNC   1
 #define RAY_IPC_MSG_RESP   2
+/* An upgrade record (below): the payload is the record's bytes, not a
+ * serialized value, and is never evaluated or journaled. */
+#define RAY_IPC_MSG_UPGRADE 3
+/* A journal note: written by the server after a journaled restricted
+ * request whose trusted calls ran lifted, never sent on the wire.  Its
+ * payload is an I64 vector of those lambdas' identities, in call order;
+ * replay pairs it with the frame right before it (ray_lift_log_t). */
+#define RAY_IPC_MSG_JNOTE   4
+
+/* ===== Transports =====
+ *
+ * A connection opens on TCP as it always has.  The second byte of the
+ * client's greeting, zero until now, carries its capabilities; a server
+ * that understands them answers with the capabilities both share in the
+ * high bits of its own second byte (the low bit stays the auth flag), and
+ * only when the client advertised any, so an older client never sees a
+ * byte it would refuse.  With RAY_IPC_CAP_XPORT agreed, the client may
+ * then ask, in an UPGRADE frame, to move the connection: to shared-memory
+ * rings when both are on one host (core/shm.c), to remote memory across
+ * hosts with RDMA (core/rdma.c).  The server answers with an UPGRADE
+ * frame of its own: an offer, its record, or a refusal, after which the
+ * connection either moves or stays on TCP.  Both sides keep speaking the
+ * same frames; only the bytes' road changes.  The socket stays open to
+ * tell of the peer's going.
+ *
+ * The policy says what this process offers and asks for: AUTO (shared
+ * memory on one host, RDMA across hosts, else TCP), TCP (never upgrade),
+ * SHM or RDMA (that one, else refuse / fail the open). */
+#define RAY_IPC_CAP_XPORT 0x10
+/* The client takes errors with the server's frames (#1789): a reply that
+ * is an error then carries a trace record (store/serde.h), which `try`
+ * hands a handler as `remote` and the REPL prints.  Every client asks for
+ * it; a server that does not know the bit leaves it out of its answer, and
+ * then sends errors as before. */
+#define RAY_IPC_CAP_ETRACE 0x20
+#define RAY_IPC_CAP_MASK  0xF0
+
+#define RAY_IPC_XPORT_AUTO 0
+#define RAY_IPC_XPORT_TCP  1
+#define RAY_IPC_XPORT_SHM  2
+#define RAY_IPC_XPORT_RDMA 3
+
+int         ray_ipc_xport_policy_get(void);
+bool        ray_ipc_xport_policy_set(int policy);
+/* "auto" / "tcp" / "shm" / "rdma" for a policy; "tcp" / "shm" / "rdma"
+ * for a transport kind (RAY_XPORT_*).  NULL for anything else. */
+const char* ray_ipc_xport_policy_name(int policy);
+const char* ray_ipc_xport_kind_name(int kind);
+/* Parses "auto" / "tcp" / "shm" / "rdma"; -1 for anything else. */
+int         ray_ipc_xport_policy_parse(const char* s, size_t n);
 
 #define RAY_IPC_FLAG_COMPRESSED 0x01
 #define RAY_IPC_FLAG_RESTRICTED 0x02
@@ -67,6 +155,28 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
  * class keeps the value scoped to the dispatch thread should that ever
  * change. */
 int64_t ray_ipc_current_handle(void);
+ray_poll_t* ray_ipc_active_poll(void);
+ray_poll_t* ray_ipc_context_poll(void);
+bool ray_ipc_auto_journal_eval(void);
+/* Enter (true) or leave (false) the auto-journaled evaluation scope: while it
+ * is set `.log.write` is refused, because the frame being evaluated is already
+ * in the journal and a nested synthetic record would make a replay diverge
+ * from the live run.  Returns the previous value; a caller that evaluates a
+ * request it has just journaled itself (a transport other than the native
+ * IPC listener) saves it, sets true, evaluates, and restores the saved value,
+ * exactly as eval_payload does for a native SYNC frame.  Thread-local. */
+bool ray_ipc_set_auto_journal_eval(bool enabled);
+
+/* Mark the arguments of a request list `(f arg ...)` with
+ * RAY_EVAL_LITERAL_FALLBACK, recursively: an argument list whose head does
+ * not resolve, or resolves to a value that is not callable, evaluates to
+ * itself.  A live request is evaluated so, and journal replay marks a
+ * journaled request the same way, so it rebuilds the same state (#1006). */
+void ray_ipc_mark_request_args(ray_t* msg);
+#define RAY_IPC_HAS_SET_AUTO_JOURNAL_EVAL 1
+#ifdef DEBUG
+void ray_ipc_set_auto_journal_eval_for_test(bool enabled);
+#endif
 
 /* The SOCKET fd behind the current connection, whatever protocol phase it is
  * in (`.z.e` asks about the transport, not the IPC handle namespace, so this
