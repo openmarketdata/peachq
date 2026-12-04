@@ -365,7 +365,7 @@ static inline __attribute__((always_inline)) void mw_block(ray_t* out, const voi
         }
     for (int64_t t = i - N + 1; t <= i; t++)
         for (int h = 0; h < 4; h++) {
-            mw_v4 v; mw_m4 iv, ok;
+            mw_v4 v = {0}; mw_m4 iv = {0}, ok = {0};
             mw_vload(d, iesz, isf, k == MW_SUM || k == MW_DEV, t + 4 * h, &v, &iv, &ok);
             nul[h] |= ~ok;
             if (k == MW_SUM) a[h] = mw_pick(ok, t == i - N + 1 ? v : a[h] + v, a[h]);

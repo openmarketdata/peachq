@@ -355,6 +355,27 @@ RAY_INLINE void heap_insert_block(ray_heap_t* h, ray_t* blk, uint8_t order) {
     h->avail |= (1ULL << order);
 }
 
+/* --------------------------------------------------------------------------
+ * Eager page release for large freed blocks
+ *
+ * Freed blocks sit on freelists with every page they ever touched still
+ * resident — GC pass 5 decommits them eventually, but deferred GC is the
+ * default (\g 0), so a large free holds its RSS indefinitely.  Release the
+ * interior pages of big coalesced blocks at insert time: the block stays
+ * linked (ray_vm_release_block keeps the first page — the freelist links
+ * live at offset 0-15) while the kernel reclaims the rest.  The 2 MB floor
+ * bounds the cost to one madvise per large free and matches the THP
+ * granularity; smaller blocks stay deferred to ray_heap_gc pass 5.
+ * -------------------------------------------------------------------------- */
+#define RAY_EAGER_RELEASE_ORDER 21  /* 2 MB */
+
+static void heap_release_interior(ray_heap_t* h, ray_t* blk, uint8_t order) {
+    if (order < RAY_EAGER_RELEASE_ORDER) return;
+    int pidx = heap_find_pool(h, blk);
+    if (pidx < 0) return;  /* untracked pool — THP flag unknown, stay safe */
+    ray_vm_release_block(blk, BSIZEOF(order), h->pools[pidx].hugepage != 0);
+}
+
 RAY_INLINE void heap_split_block(ray_heap_t* h, ray_t* blk,
                                 uint8_t target_order, uint8_t block_order) {
     while (block_order > target_order) {
@@ -398,6 +419,7 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
             blk = (buddy < blk) ? buddy : blk;
         }
         heap_insert_block(h, blk, order);
+        heap_release_interior(h, blk, order);
         return;
     }
 
@@ -418,6 +440,7 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
     }
 
     heap_insert_block(h, blk, order);
+    heap_release_interior(h, blk, order);
 }
 
 /* --------------------------------------------------------------------------
@@ -1648,6 +1671,29 @@ static void dfd_validate_freelists(void) {
 }
 #endif
 
+/* --------------------------------------------------------------------------
+ * Decommit interior pages of one heap's free blocks (order >= 13 = 8 KB,
+ * the smallest order with releasable interior pages).  The avail bitmap
+ * gates the whole walk so heaps with no large free block cost one load.
+ * Only call on a heap whose freelists are quiescent: the owning thread
+ * itself, or any heap while workers are idle. */
+static void heap_release_freelist_pages(ray_heap_t* gh) {
+    uint64_t avail = gh->avail & ~((1ULL << 13) - 1);
+    if (!avail) return;
+    for (int i = 13; i < RAY_HEAP_FL_SIZE; i++) {
+        if (!(avail & (1ULL << i))) continue;
+        ray_fl_head_t* head = &gh->freelist[i];
+        ray_t* blk = head->fl_next;
+        while (blk != (ray_t*)head) {
+            size_t bsize = BSIZEOF(i);
+            int rpidx = heap_find_pool(gh, blk);
+            bool hp = (rpidx >= 0) ? (gh->pools[rpidx].hugepage != 0) : false;
+            ray_vm_release_block(blk, bsize, hp);
+            blk = blk->fl_next;
+        }
+    }
+}
+
 void ray_heap_gc(void) {
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
@@ -1709,9 +1755,13 @@ void ray_heap_gc(void) {
             for (uint32_t p = 0; p < gh->pool_count; ) {
                 ray_pool_hdr_t* phdr = (ray_pool_hdr_t*)gh->pools[p].base;
 
-                /* Skip standard pools and last-remaining pool */
-                if (phdr->pool_order <= RAY_HEAP_POOL_ORDER
-                    || gh->pool_count <= 1) {
+                /* Skip standard pools — they are never munmapped, GC
+                 * decommits their pages via pass 5 instead.  Oversized
+                 * pools are reclaimed even when they are the heap's last
+                 * pool: heap_add_pool maps a fresh one on demand, so
+                 * dropping to zero pools is safe and lets the largest
+                 * single reservation go back to the OS. */
+                if (phdr->pool_order <= RAY_HEAP_POOL_ORDER) {
                     p++;
                     continue;
                 }
@@ -1838,53 +1888,29 @@ void ray_heap_gc(void) {
             }
         }
 
-        /* Pass 5: Release physical pages from free blocks in every
-         * idle heap.  Pass 2 may have returned blocks to worker-owned
-         * freelists; releasing only the caller heap leaves those worker
-         * pages resident across large query repetitions.
-         *
-         * Use each heap's avail bitmap (set on insert, cleared on
-         * remove) to skip the entire walk when no order >= 13 has any
-         * free block.  Tiny-query workloads — where the per-statement
-         * GC fires before any large allocation has been freed —
-         * complete pass 5 without entering the body. */
-        uint64_t large_orders_mask = ~((1ULL << 13) - 1);
-        for (int hid = 0; hid < RAY_HEAP_REGISTRY_SIZE; hid++) {
-            ray_heap_t* gh = ray_heap_registry[hid];
-            if (!gh) continue;
-            uint64_t avail = gh->avail & large_orders_mask;
-            if (!avail) continue;
-            for (int i = 13; i < RAY_HEAP_FL_SIZE; i++) {
-                if (!(avail & (1ULL << i))) continue;
-                ray_fl_head_t* head = &gh->freelist[i];
-                ray_t* blk = head->fl_next;
-                while (blk != (ray_t*)head) {
-                    size_t bsize = BSIZEOF(i);
-                    int rpidx = heap_find_pool(gh, blk);
-                    bool hp = (rpidx >= 0) ? (gh->pools[rpidx].hugepage != 0) : false;
-                    ray_vm_release_block(blk, bsize, hp);
-                    blk = blk->fl_next;
-                }
-            }
-        }
     }
 
+    /* Pass 5: Release physical pages from free blocks.  The caller's own
+     * freelists are only ever mutated by this thread — foreign frees queue
+     * on h->foreign rather than splicing h->freelist — so its release runs
+     * even while parallel work is in flight.  Other heaps' freelists are
+     * walked only when workers are idle: pass 2 may have returned blocks
+     * to worker-owned freelists, and releasing only the caller heap would
+     * leave those worker pages resident across large query repetitions. */
+    heap_release_freelist_pages(h);
+    if (safe) {
+        for (int hid = 0; hid < RAY_HEAP_REGISTRY_SIZE; hid++) {
+            ray_heap_t* gh = ray_heap_registry[hid];
+            if (!gh || gh == h) continue;
+            heap_release_freelist_pages(gh);
+        }
+    }
 }
 
 void ray_heap_release_pages(void) {
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
-    for (int i = 13; i < RAY_HEAP_FL_SIZE; i++) {
-        ray_fl_head_t* head = &h->freelist[i];
-        ray_t* blk = head->fl_next;
-        while (blk != (ray_t*)head) {
-            size_t bsize = BSIZEOF(i);
-            int rpidx = heap_find_pool(h, blk);
-            bool hp = (rpidx >= 0) ? (h->pools[rpidx].hugepage != 0) : false;
-            ray_vm_release_block(blk, bsize, hp);
-            blk = blk->fl_next;
-        }
-    }
+    heap_release_freelist_pages(h);
 }
 
 void ray_heap_merge(ray_heap_t* src) {
