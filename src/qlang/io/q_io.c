@@ -27,6 +27,7 @@
 #include "qlang/net/q_wirefile.h" /* the format writers behind q_io_set */
 #include "qlang/net/q_http_client.h" /* the http half of the resource-read seam */
 #include "qlang/ops/q_sys.h"     /* q_sys_started_restricted / _blocked — the -u 1 and -b a process started with */
+#include "core/platform.h"   /* ray_env_flag — the RAY_FADV_DONTNEED read-once switch */
 #include "lang/eval.h"      /* ray_eval_get_restricted */
 #include "lang/env.h"       /* ray_fn_unary — the .fs.i.rmtree native */
 #include "lang/internal.h"  /* ray_fs_list_fn — the quarry's sorted directory listing */
@@ -304,6 +305,16 @@ ray_t* q_io_truncate(const char* path, int64_t len) {
     return bad ? q_err(QE_IO) : NULL;
 }
 
+/* RAY_FADV_DONTNEED=1: a read-once process (bulk ETL) drops each range it has
+ * consumed from the page cache, so the cache does not fill with files no one
+ * will read again — on WSL2 the guest never feels pressure to reclaim them.
+ * Off by default: a file read twice is faster served from cache. */
+static int io_fadv_drop(void) {
+    static int v = -1;
+    if (v < 0) v = ray_env_flag("RAY_FADV_DONTNEED") ? 1 : 0;
+    return v;
+}
+
 int q_io_write_fd(int fd, const void* bytes, size_t n) {
     const char* p = (const char*)bytes;
     while (n) {
@@ -321,6 +332,13 @@ ssize_t q_io_read_fd(int fd, void* buf, size_t n) {
     ssize_t r;
     do r = read(fd, buf, n);
     while (r < 0 && errno == EINTR && !q_eval_stop_pending);
+#if defined(POSIX_FADV_DONTNEED)
+    if (r > 0 && io_fadv_drop()) {
+        off_t end = lseek(fd, 0, SEEK_CUR);       /* a pipe answers ESPIPE and is left alone */
+        if (end >= (off_t)r)
+            (void)posix_fadvise(fd, end - (off_t)r, (off_t)r, POSIX_FADV_DONTNEED);
+    }
+#endif
     return r;
 }
 
@@ -404,6 +422,10 @@ static ray_t* io_local_read(ray_t* pathstr, int64_t off, int64_t want) {
         if (buf) got = fread(buf, 1, (size_t)take, fp);
         out = ray_vec_from_raw(RAY_BYTE_ONLY, buf, (int64_t)got);
     }
+#if defined(POSIX_FADV_DONTNEED)
+    if (got > 0 && io_fadv_drop())
+        (void)posix_fadvise(fd, (off_t)off, (off_t)got, POSIX_FADV_DONTNEED);
+#endif
     free(buf);
     fclose(fp);
     return out;
