@@ -522,3 +522,7 @@ bool ray_env_flag(const char* name) {
     const char* v = getenv(name);
     return v && *v && !(v[0] == '0' && v[1] == '\0');
 }
+
+/* Stack-depth guard used by recursive parse/eval paths; the floor-tracking
+ * plumbing is upstream-only, so the guard reports "not short" here. */
+bool ray_stack_short(void) { return false; }

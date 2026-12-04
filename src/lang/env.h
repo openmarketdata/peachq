@@ -43,6 +43,38 @@ static inline const char* ray_fn_name(const ray_t* fn) {
 ray_err_t ray_env_init(void);
 void     ray_env_destroy(void);
 ray_t*    ray_env_get(int64_t sym_id);
+/* Borrowed flat global binding, ignoring local/query frames. */
+ray_t*    ray_env_get_global(int64_t sym_id);
+ray_t*    ray_env_path_get(ray_t* head, int64_t sym_id);
+ray_t*    ray_env_get_local(int64_t sym_id);
+/* A dotted name's leaf sits under a global chain of dicts held only once. */
+bool      ray_env_dotted_sole(int64_t sym_id, ray_t* leaf);
+
+/* A quoted mutator resolves once, then publishes into that same binding.
+ * scope is a frame index, or -1 for a global; dotted means dict traversal. */
+typedef struct {
+    int64_t name;
+    int64_t root;
+    int32_t scope;
+    bool dotted;
+} ray_env_target_t;
+ray_err_t ray_env_target_resolve(int64_t name, ray_env_target_t* target,
+                                 ray_t** value);
+/* A mutator reached through a head other than the literal insert or alter,
+ * or a global alias of one, is an ordinary callee: its quoted target names
+ * no binding of the function making the call.  `via_callee` resolves the
+ * name past that function's own frames (up to the frame that bounds it:
+ * its parameters, lets and captures), as compiled code does, where those
+ * frames are not in scope.  The tree walker arms the flag just before it
+ * calls such a mutator; insert and alter take it on entry. */
+ray_err_t ray_env_target_resolve_via(int64_t name, bool via_callee,
+                                     ray_env_target_t* target, ray_t** value);
+void ray_env_mutator_callee_arm(void);
+bool ray_env_mutator_callee_take(void);
+ray_err_t ray_env_target_set(const ray_env_target_t* target, ray_t* value);
+/* refs counts the mutator's owning refs, excluding binding/VM mirror refs. */
+bool ray_env_target_sole(const ray_env_target_t* target, ray_t* value,
+                          uint32_t refs);
 
 /* User-facing binder.  Refuses any name starting with `.` — that root is
  * reserved for system namespaces (.sys, .os, .io, .ipc, …) populated by
@@ -103,11 +135,91 @@ int32_t ray_env_list_user(int64_t* sym_ids, ray_t** vals, int32_t max_entries);
  * user).  Useful for sizing buffers before ray_env_list. */
 int32_t ray_env_global_count(void);
 
+/* Reverse-map a builtin function object to the sym_id it is bound under in the
+ * global env, or -1 if it is not a registered global builtin.  Serialization
+ * uses this to recover a builtin's full name, which the object only inlines to
+ * 13 bytes (ray_fn_name). */
+int64_t ray_env_builtin_sym(const ray_t* fn);
+
+/* A builtin's own registered name, read from the function object: after
+ * (set first raise) the object `first` holds reports `raise`, where
+ * ray_env_builtin_sym answers the first global holding it.  A name longer
+ * than the object inlines is completed from the global env.  -1 when `fn`
+ * is no builtin. */
+#define RAY_FN_NAME_INLINE 13
+int64_t ray_env_builtin_own_sym(const ray_t* fn);
+
 /* Local scope stack for lexical binding (let, do, lambda) */
 ray_err_t ray_env_push_scope(void);
+void      ray_env_mark_lexical_scope(int32_t below);
+/* A named-call boundary: lookups below it see only `table`'s columns
+ * (NULL for none) and then the globals. */
+ray_err_t ray_env_push_call_scope(ray_t* table, bool named);
+/* Turn the top frame into a call boundary (its current bindings stay
+ * ordinary locals; source columns bind above them). */
+void      ray_env_mark_call_scope(ray_t* table, bool named);
+/* True inside a helper called from a query (a call frame above the
+ * query's frames); `named` reports whether it was called by name. */
+bool      ray_env_in_query_helper(bool* named);
+/* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
+ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
+/* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */
+int       ray_env_binding_rows(int64_t sym_id);
+
+/* ray_env_resolve, also reporting through `rows` whether the value is a
+ * query source column (or its cell) read through a helper's call frame. */
+ray_t*    ray_env_resolve_rows(int64_t sym_id, uint8_t* rows);
+/* ray_env_resolve_rows for a name compiled code resolves at run time: an
+ * `eval` window on the scope stack belongs to a caller and is passed by. */
+ray_t*    ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows);
+/* ray_env_resolve_compiled's per-thread answers, valid while this thread's
+ * frame epoch and the global epoch are those they were cached under; the
+ * VM reads them inline before calling it. */
+#define RAY_RESOLVE_CACHE_BITS 8
+typedef struct { int64_t sym; uint64_t fe, ge; ray_t* val; uint8_t rows; } ray_resolve_cache_t;
+extern _Thread_local uint64_t g_frame_epoch;
+extern _Atomic uint64_t g_global_epoch;
+extern _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
+static inline uint32_t ray_resolve_cache_slot(int64_t sym_id) {
+    return (uint32_t)(((uint64_t)sym_id * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - RAY_RESOLVE_CACHE_BITS));
+}
+/* ray_env_get for the compiler: an `eval` window on the scope stack belongs
+ * to a caller of the body being compiled and is passed by. */
+ray_t*    ray_env_get_compiled(int64_t sym_id);
+/* Mark the top scope frame as a compiled frame's `eval`/`resolve` window. */
+void      ray_env_mark_eval_window(void);
+ray_err_t ray_env_push_query_scope(void);
 void ray_env_pop_scope(void);
+/* Run code in isolation from the frames now on the stack: until the
+ * matching end it sees only frames pushed after the begin, then the
+ * globals.  Pass the end what the begin returned. */
+int32_t   ray_env_isolate_begin(void);
+void      ray_env_isolate_end(int32_t saved);
 int32_t   ray_env_scope_depth(void);
+/* True when a query scope frame sits at index >= depth: a nested query has
+ * bound its own columns since the frame that was at depth-1 was pushed. */
+bool      ray_env_query_scope_above(int32_t depth);
 ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val);
+ray_t*    ray_env_get_lexical_local(int64_t sym_id);
+/* A read of the lazy handle `lazy` a lookup found bound to `sym_id`: forced
+ * at that binding, as any read of the name forces it (#1860).  The concrete
+ * value, owned; the value's own error, owned; or `lazy` retained when no
+ * frame binds that very object. */
+ray_t*    ray_env_read_bound(int64_t sym_id, ray_t* lazy);
+/* The same for a body an `eval` window's text calls: every window is
+ * passed by (see ray_scope_frame_t.eval_window). */
+ray_t*    ray_env_get_lexical_local_callee(int64_t sym_id);
+bool      ray_env_has_lexical_local(int64_t sym_id);
+int32_t   ray_env_lexical_scope_depth(int64_t sym_id);
+ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val);
+ray_t*    ray_env_capture_locals(void);
+/* The same, also returning the captures' row flags (RAY_BYTE_ONLY, owned, NULL
+ * when none is set) and the serial of the innermost query frame (0 if
+ * none): the flags are meaningful only under that frame. */
+ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial);
+ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial);
+/* Serial of the innermost query frame, 0 outside queries. */
+uint32_t  ray_env_query_serial(void);
 
 /* Barrier frame: name lookup stops at this frame instead of walking the
  * frames below it (q function frames are strictly local; frames pushed
@@ -120,7 +232,9 @@ ray_t*    ray_env_get_local(int64_t sym_id);
  * bind: push a fresh frame and bind syms[i] -> slots[i] (NULL slots —
  * let-locals whose initializer hasn't run yet — are skipped) plus
  * `self` -> self_obj, so a dynamic tree-walk eval inside bytecode
- * resolves the same names the tree-walk fallback would.
+ * resolves the same names the tree-walk fallback would. Negative syms
+ * are private compiler slots: skip them in bind/sync without compacting
+ * the slot-indexed symbol array.
  * sync: write the frame's (possibly let-updated) values back into the
  * slots, then pop the frame. */
 ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,

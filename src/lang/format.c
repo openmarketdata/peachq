@@ -423,6 +423,10 @@ static const char* null_literal(int8_t type) {
     }
 }
 
+const char* ray_fmt_null_literal(int8_t type) {
+    return null_literal(type);
+}
+
 /* ===== Vector element formatter ===== */
 
 static void fmt_raw_elem(fmt_buf_t* b, ray_t* vec, int64_t idx) {

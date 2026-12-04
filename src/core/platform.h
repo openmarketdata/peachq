@@ -149,6 +149,8 @@ void* ray_vm_alloc_aligned(size_t size, size_t alignment);
  * if the hint was issued (Linux THP); false where unsupported (macOS, WASM,
  * Windows). */
 bool ray_vm_hugepage(void* ptr, size_t size);
+/* Stack-depth guard used by recursive parse/eval paths. */
+bool ray_stack_short(void);
 
 /* --------------------------------------------------------------------------
  * Threading API

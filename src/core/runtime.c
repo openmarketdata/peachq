@@ -222,6 +222,19 @@ const char* ray_error_msg(void) {
     return ray_last_err_msg;
 }
 
+/* Message for an error object: peachq keeps the message in TLS, not on the
+ * object, so this answers the last-raised message. */
+const char* ray_err_msg(ray_t* err) {
+    return (err && RAY_IS_ERR(err)) ? ray_error_msg() : NULL;
+}
+
+/* raise-pending plumbing is upstream-only; nothing is ever pending here. */
+void ray_raise_clear(void) {}
+bool ray_raise_render(char* buf, size_t cap) {
+    if (buf && cap) buf[0] = ' ';
+    return false;
+}
+
 void ray_error_clear(void) {
     ray_last_err_msg[0] = '\0';
     if (__VM) __VM->err.msg[0] = '\0';

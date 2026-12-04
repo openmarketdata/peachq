@@ -146,6 +146,7 @@ ray_t* ray_build_sys_args(int argc, char** argv);
 ray_t* ray_error(const char* code, const char* fmt, ...);
 /* Read error code from a RAY_ERROR object (returns pointer to sdata) */
 const char* ray_err_code(ray_t* err);
+const char* ray_err_msg(ray_t* err);
 /* ray_error_free() is published in include/rayforce.h */
 
 /* Read VM error detail message (NULL if empty) */

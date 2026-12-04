@@ -29,8 +29,10 @@
 #endif
 
 #include "core/timer.h"
+#include "core/runtime.h"   /* ray_error_msg */
 #include "lang/internal.h"
 #include "mem/sys.h"
+#include "core/termesc.h"   /* the error line is escaped (#1935) */
 #include <stdio.h>
 #include <string.h>
 #if defined(RAY_OS_WINDOWS)
@@ -53,6 +55,21 @@ int64_t ray_time_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+#endif
+}
+
+int64_t ray_time_now_ns(void) {
+#if defined(RAY_OS_WINDOWS)
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    int64_t sec = cnt.QuadPart / freq.QuadPart;
+    int64_t rem = cnt.QuadPart % freq.QuadPart;
+    return sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 #endif
 }
 
@@ -146,6 +163,15 @@ int64_t ray_timers_add(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn) 
 
 bool ray_timers_del(ray_timers_t* t, int64_t id) {
     if (!t) return false;
+    /* Active invocations first, innermost to outermost: their timers are
+     * out of the heap.  Only mark; the dispatcher owns the timer and its
+     * lambda until the callback returns. */
+    for (ray_timer_frame_t* f = t->firing; f; f = f->prev) {
+        if (f->timer->id != id) continue;
+        if (f->dead) return false;          /* already deleted: idempotent */
+        f->dead = true;
+        return true;
+    }
     for (int64_t i = 0; i < t->n; i++) {
         if (t->heap[i]->id != id) continue;
         ray_release(t->heap[i]->fn);
@@ -167,14 +193,19 @@ int64_t ray_timers_next_deadline_ms(ray_timers_t* t) {
     return t->heap[0]->exp_ms;
 }
 
-void ray_timers_fire_expired(ray_timers_t* t) {
-    if (!t || t->n == 0) return;
+uint32_t ray_timers_fire_expired(ray_timers_t* t) {
+    if (!t || t->n == 0) return 0;
 
     int64_t now = ray_time_now_ms();
+    uint32_t fired = 0;
 
+    /* The timer is popped before its callback runs, so no heap index is held
+     * across the call: a nested fire or a delete may reshape the heap freely,
+     * and the loop condition re-reads t->n and the head each iteration. */
     while (t->n > 0 && t->heap[0]->exp_ms <= now) {
         /* Pop the head: swap with tail, sift down. */
         ray_timer_t* timer = t->heap[0];
+        fired++;
         t->n--;
         if (t->n > 0) {
             t->heap[0] = t->heap[t->n];
@@ -185,39 +216,57 @@ void ray_timers_fire_expired(ray_timers_t* t) {
          * releases both.  The result (if any) is a new ref the caller
          * must release. */
         ray_t* arg    = make_i64(now);
+        /* A callback is a top-level evaluation of its own: a (raise x)
+         * left uncaught by the last REPL line must not be reported
+         * against this callback's error. */
+        ray_raise_clear();
+        ray_timer_frame_t frame = { timer, false, t->firing };
+        t->firing = &frame;
         ray_t* result = call_fn1(timer->fn, arg);
+        /* The callback may have re-entered this function; every nested
+         * frame has unwound by now, so t->firing is &frame again. */
+        t->firing = frame.prev;
+        bool dead = frame.dead;
         ray_release(arg);
         if (result) {
             if (RAY_IS_ERR(result)) {
-                ray_t* msg = ray_fmt(result, 0);
-                if (msg && ray_str_ptr(msg)) {
-                    fprintf(stderr, "timer %lld: %.*s\n",
-                            (long long)timer->id,
-                            (int)ray_str_len(msg),
-                            ray_str_ptr(msg));
-                }
-                if (msg) ray_release(msg);
+                /* An error formats as its code alone; the message lives
+                 * in the runtime's last-error slot, or, for an uncaught
+                 * (raise x), x itself is pending.  Print both, as the
+                 * REPL does, so a failing poll names its peer and cause. */
+                char code[8] = {0};
+                char raised[512];
+                memcpy(code, result->sdata, result->slen < 7 ? result->slen : 7);
+                const char* detail = ray_err_msg(result);
+                if (!detail && ray_raise_render(raised, sizeof raised)) detail = raised;
+                fprintf(stderr, "timer %lld: error: ", (long long)timer->id);
+                ray_esc_puts(stderr, code);
+                if (detail) { fputs(": ", stderr); ray_esc_puts(stderr, detail); }
+                fputc('\n', stderr);
+                ray_raise_clear();
                 ray_error_free(result);
             } else {
                 ray_release(result);
             }
         }
 
-        /* Re-schedule or free. */
-        if (timer->num == 0) {
-            /* Forever: re-push. */
+        /* Re-schedule or free.  Re-arm from the schedule, so the cadence
+         * stays exact while callbacks are cheap, but never into the past:
+         * a callback that overran its period would otherwise leave the
+         * timer T/tic deadlines behind, and this loop would fire it that
+         * many times back-to-back before the poll loop served any I/O.
+         * Missed intervals are skipped, not replayed. */
+        if (!dead && (timer->num == 0 || timer->num > 1)) {
+            if (timer->num > 1) timer->num--;
+            now = ray_time_now_ms();
             timer->exp_ms += timer->tic_ms;
-            t->heap[t->n] = timer;
-            heap_up(t->heap, t->n);
-            t->n++;
-        } else if (timer->num > 1) {
-            timer->num--;
-            timer->exp_ms += timer->tic_ms;
+            if (timer->exp_ms <= now) timer->exp_ms = now + timer->tic_ms;
             t->heap[t->n] = timer;
             heap_up(t->heap, t->n);
             t->n++;
         } else {
-            /* num == 1: last fire just happened. */
+            /* num == 1: last fire just happened, or the callback deleted
+             * its own timer. */
             ray_release(timer->fn);
             ray_sys_free(timer);
         }
@@ -225,6 +274,7 @@ void ray_timers_fire_expired(ray_timers_t* t) {
         /* Refresh `now` in case callbacks took meaningful time. */
         now = ray_time_now_ms();
     }
+    return fired;
 }
 
 void ray_timers_pump_for(ray_timers_t* t, int64_t budget_ms) {

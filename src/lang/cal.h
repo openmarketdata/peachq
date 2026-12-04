@@ -48,7 +48,12 @@ static inline int32_t date_years_by_days(int yy) {
     return (int32_t)((int64_t)yy * 365 + yy / 4 - yy / 100 + yy / 400);
 }
 
-/* Decode: days-since-epoch → year/month/day */
+/* Days from 1970-01-01 to 2000-01-01 (RAY_DATE_EPOCH). */
+#define RAY_DATE_EPOCH_UNIX_DAYS 10957
+
+/* Decode: days-since-epoch → year/month/day.
+ * Howard Hinnant's civil_from_days (floor-correct for negative years, so
+ * year 0 and below agree with the year/month/day extractors in temporal.c). */
 static inline void date_to_ymd(int32_t days, int* y, int* m, int* d) {
     int32_t offset = (int32_t)((uint32_t)days + (uint32_t)date_years_by_days(RAY_DATE_EPOCH - 1));
     double approx = (double)offset / 365.2425;
@@ -145,12 +150,15 @@ static inline int64_t datetime_to_ns(double val) {
 
 /* Encode: year/month/day → days-since-epoch */
 static inline int32_t ymd_to_date(int year, int month, int day) {
-    int yy = (year > 0) ? year - 1 : 0;
-    int32_t ydays = date_years_by_days(yy);
-    int leap = date_leap_year(year);
-    int mm = (month > 0) ? month - 1 : 0;
-    int32_t mdays = (int32_t)MONTHDAYS[leap][mm];
-    return ydays - date_years_by_days(RAY_DATE_EPOCH - 1) + mdays + day - 1;
+    int64_t y = (int64_t)year - (month <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t mp = month > 2 ? month - 3 : month + 9;
+    if (mp < 0) mp = 0;  /* defensive: month is validated by callers */
+    if (mp > 11) mp = 11;
+    int64_t doy = (153 * mp + 2) / 5 + day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int32_t)(era * 146097 + doe - 719468 - RAY_DATE_EPOCH_UNIX_DAYS);
 }
 
 #endif /* RAY_CAL_H */

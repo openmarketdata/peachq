@@ -323,6 +323,9 @@ void ray_error_free(ray_t* err);
  * (charv owns in-band 10); STR columns still ride every generic vector path
  * below the q boundary, per string-model spec §A/§3. */
 #define ray_is_vec(v)     (((v)->type >= RAY_BOOL && (v)->type <= RAY_TIME) || (v)->type == RAY_STR)
+static inline bool ray_is_vector_type(int8_t type) {
+    return type >= RAY_BOOL && type <= RAY_STR;
+}
 #define ray_len(v)        ((v)->len)
 /* The block's slot count under a name that announces a raw read — a dict or
  * table block has 2, a STR atom's is not a length. */
@@ -639,6 +642,46 @@ ray_t* ray_list_append(ray_t* list, ray_t* item);
 ray_t* ray_list_get(ray_t* list, int64_t idx);
 ray_t* ray_list_set(ray_t* list, int64_t idx, ray_t* item);
 ray_t* ray_list_insert_at(ray_t* list, int64_t idx, ray_t* item);
+
+/* Consuming forms of the growing writes: on failure the input (the
+ * caller's) is released and the error answered. */
+#define RAY_TAKE_FAILED_(in, out) \
+    (__builtin_expect((out) != (in), 0) && (!(out) || RAY_IS_ERR(out)) && (in) && !RAY_IS_ERR(in))
+static inline ray_t* ray_vec_append_take(ray_t* v, const void* e) {
+    ray_t* r = ray_vec_append(v, e);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_vec_insert_at_take(ray_t* v, int64_t idx, const void* e) {
+    ray_t* r = ray_vec_insert_at(v, idx, e);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_str_vec_append_take(ray_t* v, const char* s, size_t len) {
+    ray_t* r = ray_str_vec_append(v, s, len);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_str_vec_set_take(ray_t* v, int64_t idx, const char* s, size_t len) {
+    ray_t* r = ray_str_vec_set(v, idx, s, len);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_str_vec_insert_at_take(ray_t* v, int64_t idx, const char* s, size_t len) {
+    ray_t* r = ray_str_vec_insert_at(v, idx, s, len);
+    if (RAY_TAKE_FAILED_(v, r)) ray_release(v);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_list_append_take(ray_t* l, ray_t* item) {
+    ray_t* r = ray_list_append(l, item);
+    if (RAY_TAKE_FAILED_(l, r)) ray_release(l);
+    return r ? r : ray_error("oom", NULL);
+}
+static inline ray_t* ray_list_insert_at_take(ray_t* l, int64_t idx, ray_t* item) {
+    ray_t* r = ray_list_insert_at(l, idx, item);
+    if (RAY_TAKE_FAILED_(l, r)) ray_release(l);
+    return r ? r : ray_error("oom", NULL);
+}
 ray_t* ray_list_insert_many(ray_t* list, ray_t* idxs, ray_t* vals);
 
 /* ===== Symbol Intern Table API ===== */
