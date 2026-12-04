@@ -137,6 +137,9 @@ typedef void (*ray_thread_fn)(void* arg);
 void* ray_vm_alloc(size_t size);
 void  ray_vm_free(void* ptr, size_t size);
 void  ray_vm_release(void* ptr, size_t size);
+/* Whether the on/off switch `name` (RAYFORCE_NO_FSYNC, ...) is set to a
+ * value other than the empty string and "0". */
+bool  ray_env_flag(const char* name);
 /* Release physical pages for a free block.  When hugepage is true, only the
  * 2MB-aligned interior is released so a partial MADV_DONTNEED does not
  * shatter the transparent huge page. */

@@ -33,6 +33,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /* ──────────────────────────────────────────────────────────────────
  * Allocation helpers
@@ -142,7 +144,7 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
     /* Temporary popcount[seg] buffer.  ray_alloc returns a ray_t*
      * whose data area is the byte buffer we need. */
     ray_t* pop_block = ray_alloc((size_t)n_segs * sizeof(uint32_t));
-    if (!pop_block) return NULL;
+    if (!pop_block) return ray_error("oom", NULL);   /* NULL is every row */
     uint32_t* popcount = (uint32_t*)ray_data(pop_block);
 
     /* Pass 1 — parallel popcount per segment. */
@@ -185,7 +187,7 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
     ray_t* block = ray_rowsel_new(nrows, total_pass, idx_count);
     if (!block) {
         ray_release(pop_block);
-        return NULL;
+        return ray_error("oom", NULL);
     }
 
     /* Fill seg_flags + seg_offsets in a second sequential walk over
@@ -261,13 +263,25 @@ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs) {
     b->idx        = (uint16_t*)ray_alloc_raw((size_t)b->idx_cap * sizeof(uint16_t));
     b->idx_len    = 0;
     b->total_pass = 0;
-    /* All three allocs must succeed — raw allocator is fatal-by-contract
-     * (no recovery path in Rayforce; same as ray_alloc failure callers). */
-    assert(b->seg_flags && "rowsel_builder_init: OOM on seg_flags");
-    assert(b->seg_off   && "rowsel_builder_init: OOM on seg_off");
-    assert(b->idx       && "rowsel_builder_init: OOM on idx");
+    /* An array that failed to allocate marks the builder oom: the emits do
+     * nothing and finish answers NULL, which its callers take as oom (an
+     * assert would compile away under -DNDEBUG, #652). */
+    b->oom = !b->seg_flags || !b->seg_off || !b->idx;
+    if (b->oom) return;
     /* seg_off[0] is already 0 from ray_calloc_raw; kept explicit for clarity. */
     b->seg_off[0] = 0;
+}
+
+/* idx[] room for `need` entries; false (the builder oom) when it cannot grow */
+static bool rowsel_builder_reserve(rowsel_builder_t* b, uint32_t need) {
+    if (need <= b->idx_cap) return true;
+    uint32_t newcap = b->idx_cap ? b->idx_cap : 8u;
+    while (newcap < need) newcap *= 2u;
+    uint16_t* grown = (uint16_t*)ray_realloc_raw(b->idx, (size_t)newcap * sizeof(uint16_t));
+    if (!grown) { b->oom = true; return false; }   /* b->idx stays, finish frees it */
+    b->idx = grown;
+    b->idx_cap = newcap;
+    return true;
 }
 
 void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
@@ -275,6 +289,7 @@ void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
     /* seg is a BUILDER-LOCAL index — must be in [0, b->n_segs).
      * Passing a global segment id here would index past the allocated
      * seg_flags[]/seg_off[] arrays and silently corrupt the heap. */
+    if (b->oom) return;
     assert(seg < b->n_segs && "rowsel_emit_segment: seg is not builder-local");
 
     /* Mark this segment's start offset into the local idx[]. */
@@ -294,12 +309,7 @@ void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
     } else {
         b->seg_flags[seg] = RAY_SEL_MIX;
         /* Grow idx[] geometrically to fit this segment's pc indices. */
-        if (b->idx_len + pc > b->idx_cap) {
-            uint32_t newcap = b->idx_cap ? b->idx_cap : 8u;
-            while (newcap < b->idx_len + pc) newcap *= 2u;
-            b->idx = (uint16_t*)ray_realloc_raw(b->idx, (size_t)newcap * sizeof(uint16_t));
-            b->idx_cap = newcap;
-        }
+        if (!rowsel_builder_reserve(b, b->idx_len + pc)) return;
         for (int64_t i = 0; i < n; i++)
             if (morsel_bool[i]) b->idx[b->idx_len++] = (uint16_t)i;
     }
@@ -307,16 +317,73 @@ void rowsel_emit_segment(rowsel_builder_t* b, uint32_t seg,
     b->seg_off[seg + 1] = b->idx_len;
 }
 
+void rowsel_emit_uniform(rowsel_builder_t* b, uint32_t seg, uint8_t d, int64_t n) {
+    if (b->oom) return;
+    assert(seg < b->n_segs && "rowsel_emit_uniform: seg is not builder-local");
+    b->seg_off[seg] = b->idx_len;
+    /* rowsel_emit_segment's classification of n equal bools */
+    if (d && n > 0) { b->seg_flags[seg] = RAY_SEL_ALL; b->total_pass += n; }
+    else b->seg_flags[seg] = RAY_SEL_NONE;
+    b->seg_off[seg + 1] = b->idx_len;
+}
+
+void rowsel_emit_runs(rowsel_builder_t* b, uint32_t seg, const uint16_t* ends,
+                      const uint8_t* pass, uint32_t n_runs, int64_t n) {
+    if (b->oom) return;
+    assert(seg < b->n_segs && "rowsel_emit_runs: seg is not builder-local");
+    b->seg_off[seg] = b->idx_len;
+    uint32_t pc = 0, s0 = 0;
+    for (uint32_t r = 0; r < n_runs; r++) {
+        pc += pass[r] ? (uint32_t)ends[r] - s0 : 0;
+        s0 = ends[r];
+    }
+    b->total_pass += pc;
+    /* rowsel_emit_segment's NONE / ALL / MIX classification */
+    if (pc == 0) {
+        b->seg_flags[seg] = RAY_SEL_NONE;
+    } else if ((int64_t)pc == n) {
+        b->seg_flags[seg] = RAY_SEL_ALL;
+    } else {
+        b->seg_flags[seg] = RAY_SEL_MIX;
+        /* room for pc indices plus one 16-index store past them (below) */
+        if (!rowsel_builder_reserve(b, b->idx_len + pc + 16)) return;
+        /* a passing run's indices in fixed 16-index stores: the indices a
+         * store writes past the run are overwritten by the next passing
+         * run's (out advances by the run's length only), and the last
+         * store's tail lies past idx_len, inside the capacity reserved
+         * above, where nothing reads it */
+        typedef uint16_t idx16_t __attribute__((vector_size(32)));
+        const idx16_t iota = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+        uint16_t* out = b->idx + b->idx_len;
+        s0 = 0;
+        for (uint32_t r = 0; r < n_runs; r++) {
+            const uint32_t e = ends[r];
+            if (pass[r]) {
+                for (uint32_t i = s0; i < e; i += 16) {
+                    const idx16_t v = iota + (uint16_t)i;
+                    memcpy(out + (i - s0), &v, sizeof v);
+                }
+                out += e - s0;
+            }
+            s0 = e;
+        }
+        b->idx_len += pc;
+    }
+    b->seg_off[seg + 1] = b->idx_len;
+}
+
 ray_t* rowsel_builder_finish(rowsel_builder_t* builders, uint32_t n_workers,
                              int64_t nrows) {
     int64_t total_pass = 0;
     int64_t idx_count  = 0;
+    bool oom = false;
     for (uint32_t w = 0; w < n_workers; w++) {
         total_pass += builders[w].total_pass;
         idx_count  += builders[w].idx_len;
+        oom |= builders[w].oom;
     }
 
-    ray_t* block = ray_rowsel_new(nrows, total_pass, idx_count);
+    ray_t* block = oom ? NULL : ray_rowsel_new(nrows, total_pass, idx_count);
     if (block) {
         uint8_t*  seg_flags   = ray_rowsel_flags(block);
         uint32_t* seg_offsets = ray_rowsel_offsets(block);
@@ -487,7 +554,7 @@ ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred) {
 
     /* Pass 1 — count survivors per segment. */
     ray_t* pop_block = ray_alloc((size_t)n_segs * sizeof(uint32_t));
-    if (!pop_block) return NULL;
+    if (!pop_block) return ray_error("oom", NULL);
     uint32_t* popcount = (uint32_t*)ray_data(pop_block);
     memset(popcount, 0, (size_t)n_segs * sizeof(uint32_t));
 
@@ -531,7 +598,7 @@ ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred) {
     ray_t* block = ray_rowsel_new(nrows, total_pass, idx_count);
     if (!block) {
         ray_release(pop_block);
-        return NULL;
+        return ray_error("oom", NULL);
     }
     uint8_t*  seg_flags   = ray_rowsel_flags(block);
     uint32_t* seg_offsets = ray_rowsel_offsets(block);
@@ -579,4 +646,167 @@ ray_t* ray_rowsel_refine(ray_t* existing, ray_t* pred) {
 
     ray_release(pop_block);
     return block;
+}
+
+ray_t* ray_rowsel_intersect(ray_t* a, ray_t* b) {
+    if (!a || !b) return NULL;
+    ray_rowsel_t* am = ray_rowsel_meta(a);
+    ray_rowsel_t* bm = ray_rowsel_meta(b);
+    if (am->nrows != bm->nrows || am->n_segs != bm->n_segs) return NULL;
+
+    uint32_t ns = am->n_segs;
+    const uint8_t* af = ray_rowsel_flags(a);
+    const uint8_t* bf = ray_rowsel_flags(b);
+    const uint32_t* ao = ray_rowsel_offsets(a);
+    const uint32_t* bo = ray_rowsel_offsets(b);
+    const uint16_t* ai = ray_rowsel_idx(a);
+    const uint16_t* bi = ray_rowsel_idx(b);
+    int64_t total = 0;
+    int64_t idx_count = 0;
+
+    /* Count the intersection per segment.  MIX arrays are sorted by every
+     * producer, so MIX∩MIX is a linear two-cursor walk. */
+    for (uint32_t s = 0; s < ns; s++) {
+        int64_t ss = (int64_t)s * RAY_MORSEL_ELEMS;
+        int64_t se = ss + RAY_MORSEL_ELEMS;
+        if (se > am->nrows) se = am->nrows;
+        int64_t seg_len = se - ss;
+        int64_t pc = 0;
+        if (af[s] == RAY_SEL_NONE || bf[s] == RAY_SEL_NONE) {
+            pc = 0;
+        } else if (af[s] == RAY_SEL_ALL && bf[s] == RAY_SEL_ALL) {
+            pc = seg_len;
+        } else if (af[s] == RAY_SEL_ALL) {
+            pc = bo[s + 1] - bo[s];
+        } else if (bf[s] == RAY_SEL_ALL) {
+            pc = ao[s + 1] - ao[s];
+        } else {
+            uint32_t ap = ao[s], ae = ao[s + 1];
+            uint32_t bp = bo[s], be = bo[s + 1];
+            while (ap < ae && bp < be) {
+                uint16_t av = ai[ap], bv = bi[bp];
+                if (av < bv) ap++;
+                else if (bv < av) bp++;
+                else { pc++; ap++; bp++; }
+            }
+        }
+        total += pc;
+        if (pc > 0 && pc != seg_len) idx_count += pc;
+    }
+
+    ray_t* out = ray_rowsel_new(am->nrows, total, idx_count);
+    if (!out) return NULL;
+    uint8_t* of = ray_rowsel_flags(out);
+    uint32_t* oo = ray_rowsel_offsets(out);
+    uint16_t* oi = ray_rowsel_idx(out);
+    uint32_t cum = 0;
+
+    for (uint32_t s = 0; s < ns; s++) {
+        oo[s] = cum;
+        int64_t ss = (int64_t)s * RAY_MORSEL_ELEMS;
+        int64_t se = ss + RAY_MORSEL_ELEMS;
+        if (se > am->nrows) se = am->nrows;
+        int64_t seg_len = se - ss;
+
+        if (af[s] == RAY_SEL_NONE || bf[s] == RAY_SEL_NONE) {
+            of[s] = RAY_SEL_NONE;
+        } else if (af[s] == RAY_SEL_ALL && bf[s] == RAY_SEL_ALL) {
+            of[s] = RAY_SEL_ALL;
+        } else {
+            const uint16_t* src = NULL;
+            uint32_t begin = 0, end = 0;
+            if (af[s] == RAY_SEL_ALL) {
+                src = bi; begin = bo[s]; end = bo[s + 1];
+            } else if (bf[s] == RAY_SEL_ALL) {
+                src = ai; begin = ao[s]; end = ao[s + 1];
+            }
+
+            if (src) {
+                uint32_t pc = end - begin;
+                if ((int64_t)pc == seg_len) {
+                    of[s] = RAY_SEL_ALL;
+                } else {
+                    for (uint32_t p = begin; p < end; p++) oi[cum++] = src[p];
+                    of[s] = pc == 0 ? RAY_SEL_NONE : RAY_SEL_MIX;
+                }
+            } else {
+                uint32_t ap = ao[s], ae = ao[s + 1];
+                uint32_t bp = bo[s], be = bo[s + 1];
+                uint32_t count = 0;
+                uint32_t cp = ap, dp = bp;
+                while (cp < ae && dp < be) {
+                    uint16_t av = ai[cp], bv = bi[dp];
+                    if (av < bv) cp++;
+                    else if (bv < av) dp++;
+                    else { count++; cp++; dp++; }
+                }
+                if ((int64_t)count == seg_len) {
+                    of[s] = RAY_SEL_ALL;
+                    continue;
+                }
+                while (ap < ae && bp < be) {
+                    uint16_t av = ai[ap], bv = bi[bp];
+                    if (av < bv) ap++;
+                    else if (bv < av) bp++;
+                    else { oi[cum++] = av; ap++; bp++; }
+                }
+                of[s] = count == 0 ? RAY_SEL_NONE : RAY_SEL_MIX;
+            }
+        }
+    }
+    oo[ns] = cum;
+    return out;
+}
+
+ray_t* ray_rowsel_head(ray_t* sel, int64_t limit) {
+    if (!sel) return NULL;
+    ray_rowsel_t* m = ray_rowsel_meta(sel);
+    const uint8_t* fl = ray_rowsel_flags(sel);
+    const uint32_t* off = ray_rowsel_offsets(sel);
+    const uint16_t* ix = ray_rowsel_idx(sel);
+    uint32_t ns = m->n_segs;
+    if (limit < 0) limit = 0;
+    if (limit > m->total_pass) limit = m->total_pass;
+
+    /* Segments [0, whole) are kept as they are; cut_n rows of segment
+     * `whole` finish the head. */
+    uint32_t whole = 0;
+    int64_t kept = 0, cut_n = 0, idx_count = 0;
+    for (; whole < ns && kept < limit; whole++) {
+        int64_t ss = (int64_t)whole * RAY_MORSEL_ELEMS;
+        int64_t se = ss + RAY_MORSEL_ELEMS;
+        if (se > m->nrows) se = m->nrows;
+        int64_t pc = fl[whole] == RAY_SEL_NONE ? 0
+                   : fl[whole] == RAY_SEL_ALL  ? se - ss
+                   : (int64_t)(off[whole + 1] - off[whole]);
+        if (kept + pc > limit) { cut_n = limit - kept; idx_count += cut_n; break; }
+        kept += pc;
+        if (fl[whole] == RAY_SEL_MIX) idx_count += pc;
+    }
+
+    ray_t* out = ray_rowsel_new(m->nrows, limit, idx_count);
+    if (!out) return NULL;
+    uint8_t* of = ray_rowsel_flags(out);
+    uint32_t* oo = ray_rowsel_offsets(out);
+    uint16_t* oi = ray_rowsel_idx(out);
+    uint32_t cum = 0;
+    for (uint32_t s = 0; s < ns; s++) {
+        oo[s] = cum;
+        if (s < whole) {
+            of[s] = fl[s];
+            if (fl[s] == RAY_SEL_MIX) {
+                uint32_t pc = off[s + 1] - off[s];
+                memcpy(oi + cum, ix + off[s], pc * sizeof(uint16_t));
+                cum += pc;
+            }
+        } else if (s == whole && cut_n > 0) {
+            of[s] = RAY_SEL_MIX;
+            for (int64_t i = 0; i < cut_n; i++)
+                oi[cum++] = fl[s] == RAY_SEL_ALL ? (uint16_t)i : ix[off[s] + i];
+        } else {
+            of[s] = RAY_SEL_NONE;
+        }
+    }
+    oo[ns] = cum;
+    return out;
 }

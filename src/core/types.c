@@ -22,6 +22,7 @@
  */
 
 #include "core/types.h"
+#include <math.h>
 
 /* Element sizes indexed by type tag (kdb numbering).  Sparse designated
  * initializers: the kdb 1..19 band has one gap — 3 (kdb's short-of-3, no
@@ -63,3 +64,8 @@ int  ray_version_major(void)         { return RAY_VERSION_MAJOR; }
 int  ray_version_minor(void)         { return RAY_VERSION_MINOR; }
 int  ray_version_patch(void)         { return RAY_VERSION_PATCH; }
 const char* ray_version_string(void) { return RAY_VERSION_STRING_; }
+
+#ifndef RAYFORCE_GIT_COMMIT
+#define RAYFORCE_GIT_COMMIT "unknown"
+#endif
+const char* ray_git_commit(void)     { return RAYFORCE_GIT_COMMIT; }

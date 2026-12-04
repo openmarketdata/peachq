@@ -513,3 +513,12 @@ void ray_sem_wait(ray_sem_t* s) {
 void ray_sem_signal(ray_sem_t* s) { (*s)++; }
 
 #endif /* RAY_OS_WASM */
+
+#include <stdlib.h>
+
+/* Whether the on/off switch `name` is set to a value other than the empty
+ * string and "0" (`NAME=` and `NAME=0` turn one off). */
+bool ray_env_flag(const char* name) {
+    const char* v = getenv(name);
+    return v && *v && !(v[0] == '0' && v[1] == '\0');
+}

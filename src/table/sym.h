@@ -50,6 +50,20 @@
 #define RAY_IS_SYM(t)         ((t) == RAY_SYM)
 #define RAY_SYM_ELEM(attrs)   (1u << ((attrs) & RAY_SYM_W_MASK))  /* 1,2,4,8 */
 
+/* Private ids: names of a query's private columns (the free vectors an
+ * aggregate reads as rows, #1462).  The symbol table never issues one: its
+ * ids stay below RAY_SYM_PRIVATE_LO (the interning paths refuse past it),
+ * so no string a user writes, casts, evals or receives over the wire can
+ * name one, and ray_sym_str has no string for one.  ray_sym_is_private is
+ * the only test for one. */
+#define RAY_SYM_PRIVATE_LO  ((int64_t)0x80000000)
+#define RAY_SYM_PRIVATE_HI  ((int64_t)0xFFFFFFFE)
+static inline bool ray_sym_is_private(int64_t id) {
+    return id >= RAY_SYM_PRIVATE_LO && id <= RAY_SYM_PRIVATE_HI;
+}
+/* The private id of slot k of a query (k from 0). */
+static inline int64_t ray_sym_private(int64_t k) { return RAY_SYM_PRIVATE_HI - k; }
+
 /* Determine optimal SYM width for a given dictionary size */
 static inline uint8_t ray_sym_dict_width(int64_t dict_size) {
     if (dict_size <= 255)        return RAY_SYM_W8;
@@ -122,6 +136,26 @@ static inline int64_t ray_sym_vec_lookup(ray_t* vec, const char* s, size_t n) {
  * Caller must guarantee single-threaded access. */
 int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len);
 
+/* Intern n pre-hashed, already-deduplicated strings under a single lock.
+ * Semantically identical to n ray_sym_intern calls (same ids, same dotted-
+ * segment caching); it only amortizes the lock round-trip, which matters
+ * for decoders that intern a whole column at once.  Returns 0, or -1 if
+ * any intern failed, in which case out_ids is only partially filled. */
+int64_t ray_sym_intern_batch(const uint32_t* hashes, const char* const* strs,
+                             const size_t* lens, int64_t n, int64_t* out_ids);
+/* The same for VALUES: no dotted-segment caching (see sym.c). */
+int64_t ray_sym_intern_batch_no_split(const uint32_t* hashes, const char* const* strs,
+                                      const size_t* lens, int64_t n, int64_t* out_ids);
+
+/* The atoms of n runtime ids under one lock (NULL where unknown); borrowed. */
+void ray_sym_str_batch(const int64_t* ids, int64_t n, ray_t** out);
+
+/* Monotonic counter bumped by ray_sym_init and ray_sym_destroy.  A cache
+ * keyed on sym ids is valid only while this is unchanged: ids are stable
+ * for the table's lifetime, but a teardown frees the atoms they point at. */
+uint64_t ray_sym_epoch(void);
+
+
 /* ---- Dotted name resolution (namespace paths) ---------------------------
  * A symbol whose name contains one or more '.' is a *dotted* sym.  At intern
  * time we memchr once, split the name on '.', intern each segment, and cache
@@ -152,5 +186,26 @@ static inline size_t ray_sym_bytes_upper(size_t len) {
     size_t chars_block = ((size_t)32 + len + 1 + 31) & ~(size_t)31;
     return 32 + chars_block;
 }
+
+/* Test hooks: addresses and size of the lock, g_sym and g_sym_inited. */
+uintptr_t ray_sym_test_lock_addr(void);
+uintptr_t ray_sym_test_table_addr(void);
+size_t    ray_sym_test_table_size(void);
+size_t    ray_sym_test_arena_chunks(void);
+uintptr_t ray_sym_test_inited_addr(void);
+void      ray_sym_test_set_lazy_min_bytes(size_t bytes);
+
+typedef struct ray_read_budget ray_read_budget_t;
+/* Loads any names a mapped symbol file still backs only by the mapping, so a
+ * publication can inspect the whole table.  Adds no name and changes no id. */
+bool ray_sym_materialize_lazy(void);
+/* Publish value symbols and their dotted-name segments all-or-nothing.
+ * Inputs are copied before locking; outputs remain unchanged on failure.
+ * Every new name, including dotted segments, counts against the host's
+ * max_symbols total-count cap, checked under the commit lock.
+ * Caller must prebuild all fallible result/fixup work before publication. */
+bool ray_sym_publish_values(ray_read_budget_t* budget,
+                            const char* const* strings, const size_t* lengths,
+                            size_t count, uint32_t max_symbols, int64_t* out_ids);
 
 #endif /* RAY_SYM_H */

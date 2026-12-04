@@ -53,15 +53,35 @@ extern "C" {
 #endif
 
 size_t ray_parse_i64(const char *src, size_t len, int64_t  *dst);
+/* ray_parse_i64, but the minimum, INT64_MIN (the I64 null), does not parse */
+size_t ray_parse_i64_value(const char *src, size_t len, int64_t *dst);
 size_t ray_parse_f64(const char *src, size_t len, double   *dst);
 size_t ray_parse_u64_hex(const char *src, size_t len, uint64_t *dst);
+
+/* ----------------------------------------------------------------------------
+ * Float text independent of the process's LC_NUMERIC.
+ *
+ *   ray_strtod_c   — strtod in the C locale: reads '.' as the decimal point.
+ *   ray_snprintf_c — snprintf whose output is a single number (a %g/%f/%e
+ *                    conversion, optionally signed): the locale's decimal
+ *                    point is written as '.'.  Returns what snprintf returns,
+ *                    less the bytes a multibyte decimal point gave up.
+ * ---------------------------------------------------------------------------- */
+
+double ray_strtod_c(const char *s, char **end);
+int    ray_snprintf_c(char *buf, size_t cap, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 3, 4)))
+#endif
+    ;
 
 /* ----------------------------------------------------------------------------
  * SWAR (SIMD Within A Register) digit primitives.
  *
  * Caller must guarantee 8 readable bytes at `p` for the 8-digit forms,
  * 4 for the 4-digit forms.  All loads are unaligned via memcpy.
- * Little-endian assumed (x86_64 / aarch64 in normal mode).
+ * Byte-order independent: the accumulation forms normalise the loaded
+ * word to little-endian, so they are correct on big-endian hosts too.
  * ---------------------------------------------------------------------------- */
 
 bool     ray_is_8_digits   (const void *p);

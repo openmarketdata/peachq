@@ -62,9 +62,18 @@
 /* Wire-only null marker (not a valid ray_t type) */
 #define RAY_SERDE_NULL 126
 
+/* Byte order marker written into ray_ipc_header_t.endian (0 = little, 1 = big).
+ * The payload is native-endian column bytes, so a peer rejects any frame whose
+ * byte order differs from its own rather than silently mis-ordering values. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define RAY_SERDE_ENDIAN 1
+#else
+#define RAY_SERDE_ENDIAN 0
+#endif
+
 typedef struct ray_ipc_header_t {
     uint32_t prefix;     /* RAY_SERDE_PREFIX */
-    uint8_t  version;    /* RAY_VERSION_MAJOR */
+    uint8_t  version;    /* RAY_SERDE_WIRE_VERSION */
     uint8_t  flags;      /* 0 */
     uint8_t  endian;     /* 0 = little */
     uint8_t  msgtype;    /* 0 = async, 1 = sync, 2 = response */
@@ -97,9 +106,18 @@ int64_t ray_serde_size(ray_t* obj);
  * Buffer must have at least ray_serde_size(obj) bytes. */
 int64_t ray_ser_raw(uint8_t* buf, ray_t* obj);
 
+/* An error record carries the error's own message (ray_err_msg), fixed
+ * when the error was made: the size pass and the write pass agree on it
+ * whatever is raised between them. */
+
 /* Deserialize object from buffer. Returns reconstructed ray_t*.
  * *len is updated to reflect bytes consumed. */
 ray_t*  ray_de_raw(uint8_t* buf, int64_t* len);
+
+/* Decode a raw payload using the record layout associated with its header.
+ * Needed by journals, which may contain frames written before a wire-format
+ * upgrade. */
+ray_t*  ray_de_raw_version(uint8_t* buf, int64_t* len, uint8_t version);
 
 /* Top-level: serialize to U8 vector with IPC header */
 ray_t*  ray_ser(ray_t* obj);
