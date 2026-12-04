@@ -33,37 +33,78 @@
  */
 
 #include <rayforce.h>
+#include "mem/heap.h"
 
-/* Copy null bits from src to dst (sentinel-based). dst and src must have
- * the same length. Internal helper. */
-ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src);
+/* Conservative null-check gate, not an exact count of nulls. SYM/STR encode
+ * null as id 0 / length 0 independently of metadata, including old persisted
+ * columns and raw gathers. Other vectors retain their HAS_NULLS fast path.
+ * Resolve slices here so callers never interpret their view attrs as proof
+ * that the underlying payload is null-free. This is a row-kernel gate, not
+ * a reason to reject a text optimization: equality can compare canonical
+ * payloads directly; paths requiring null-free data use has_nulls below. */
+static inline bool ray_vec_may_have_nulls(const ray_t* v) {
+    if (!v) return false;
+    if (v->type == RAY_SYM || v->type == RAY_STR) return true;
+    while ((v->attrs & RAY_ATTR_SLICE) && v->slice_parent)
+        v = v->slice_parent;
+    return (v->attrs & RAY_ATTR_HAS_NULLS) != 0;
+}
 
-/* ===== Null-model invariant validator (review item §2.1, invariant 16.4) =====
- *
- * Invariant 16.4: if a typed fixed-width column's payload contains a
- * type-correct *reserved* null sentinel (NULL_I64 = INT64_MIN, NULL_F64 =
- * any NaN, etc.), RAY_ATTR_HAS_NULLS MUST be set.  Downstream fast paths
- * gate null handling on that bit (ray_vec_is_null returns false outright
- * when it is clear), so a sentinel without the bit is a latent correctness
- * bug: null-aware ops silently treat the sentinel as an ordinary value.
- *
- * This is a DEBUG/ASAN-only enforcing mechanism.  In a release build the
- * function is compiled out entirely (the prototype expands to nothing) so
- * there is zero cost on the hot path.  It is wired into the ray_eval result
- * boundary (src/lang/eval.c) so the whole test suite exercises it across
- * every tested producer.
- *
- * Returns true (invariant holds / no-op) for: types with no reserved
- * sentinel (BOOL/U8); SYM (no-null by design — see ray_vec_is_null);
- * STR/GUID (empty string / zero-guid is a legitimate ordinary value, not a
- * reserved sentinel); slices (don't own the payload or carry HAS_NULLS);
- * zero-length vectors; LIST/TABLE/DICT are recursed into (cheaply).  On a
- * genuine violation it emits a diagnostic and aborts so it surfaces as a
- * test failure with a usable message. */
+/* An empty untyped LIST where a builtin takes a typed vector (#1790): map
+ * over an empty collection answers one.  A builtin calls these only where it
+ * raises its vector-type error, so a typed input or a non-empty list never
+ * reaches them.  ray_empty_list_as gives the empty vector of type t (a new
+ * reference) for the builtin to answer as it answers for that vector, when
+ * every type it takes gives the same answer; NULL for any other value.  A
+ * builtin whose vector answer would depend on a type answers the empty list
+ * itself (ray_is_empty_list). */
+static inline bool ray_is_empty_list(const ray_t* x) {
+    return x && x->type == RAY_LIST && x->len == 0;
+}
+static inline ray_t* ray_empty_list_as(const ray_t* x, int8_t t) {
+    return ray_is_empty_list(x) ? ray_vec_new(t, 0) : NULL;
+}
+
+/* Exact admission check for optimizations which require null-free input.
+ * Text columns cannot prove that from attrs; inspect their payload instead.
+ * Keep this out of per-row loops (use may_have_nulls + is_null there). */
+bool ray_vec_text_has_nulls(const ray_t* v);
+static inline bool ray_vec_has_nulls(const ray_t* v) {
+    if (!ray_vec_may_have_nulls(v)) return false;
+    if (v->type == RAY_SYM || v->type == RAY_STR)
+        return ray_vec_text_has_nulls(v);
+    for (int64_t i = 0; i < v->len; i++)
+        if (ray_vec_is_null((ray_t*)v, i)) return true;
+    return false;
+}
+
+/* Sentinel null test on a raw generation-0 element array (range views,
+ * scan pieces); SYM at the width class in `attrs`. */
+bool ray_raw_is_null(int8_t type, uint8_t attrs, const void* base, int64_t idx);
+
+/* Room for len more bytes in the STR pool *pool, created on first use and
+ * grown as ray_str_vec_append grows it: RAY_OK with the bytes' offset in
+ * *off (the caller copies them and advances (*pool)->len), RAY_ERR_RANGE
+ * when the end would pass UINT32_MAX, RAY_ERR_OOM (*pool unchanged). */
+ray_err_t ray_str_pool_reserve(ray_t** pool, size_t len, int64_t* off);
+
+/* DEBUG-only null-model invariant check (vec/validate.c): sentinel present
+ * in a vector's cells implies HAS_NULLS set.  Compiled out in release. */
 #ifdef DEBUG
 bool ray_check_null_invariant(const ray_t* v);
 #else
 #define ray_check_null_invariant(v) ((void)0)
 #endif
+
+/* Copy null bits from src to dst (sentinel-based). dst and src must have
+ * the same length. Internal helper. */
+ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src);
+
+/* A raw infinity in cells [off, off+n) of an F64 or F32 vector becomes the
+ * type's null, as the engine has no infinity value (#1769); HAS_NULLS is set
+ * when one did.  Called where float data enters: the deserializer (de, IPC,
+ * the journal, object files) and the Parquet reader.  Every other cell keeps
+ * its bits.  Returns whether one was found.  Other types: no-op. */
+bool ray_vec_float_noinf(ray_t* v, int64_t off, int64_t n);
 
 #endif /* RAY_VEC_H */

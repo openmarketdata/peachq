@@ -196,3 +196,35 @@ bool ray_glob_match_compiled(const ray_glob_compiled_t* c,
         return false;
     }
 }
+
+static const char* strpat_memmem(const char* s, size_t sn,
+                                 const char* needle, size_t needle_len) {
+    if (needle_len == 0) return s;
+    if (needle_len > sn) return NULL;
+    if (needle_len == 1) return (const char*)memchr(s, needle[0], sn);
+#if defined(__GLIBC__) || defined(__APPLE__) || defined(__FreeBSD__)
+    return (const char*)memmem(s, sn, needle, needle_len);
+#else
+    const char first = needle[0];
+    const char* hay = s;
+    size_t remaining = sn;
+    while (remaining >= needle_len) {
+        const char* hit = (const char*)memchr(hay, first,
+                                              remaining - needle_len + 1);
+        if (!hit) return NULL;
+        if (memcmp(hit, needle, needle_len) == 0) return hit;
+        size_t adv = (size_t)(hit - hay) + 1;
+        hay = hit + 1;
+        remaining -= adv;
+    }
+    return NULL;
+#endif
+}
+
+bool ray_str_find_literal(const char* s, size_t sn, const char* nd, size_t nl,
+                          size_t* out_pos) {
+    const char* hit = strpat_memmem(s, sn, nd, nl);
+    if (!hit) return false;
+    if (out_pos) *out_pos = (size_t)(hit - s);
+    return true;
+}
