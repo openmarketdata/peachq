@@ -27,7 +27,6 @@
 #include "qlang/net/q_wirefile.h" /* the format writers behind q_io_set */
 #include "qlang/net/q_http_client.h" /* the http half of the resource-read seam */
 #include "qlang/ops/q_sys.h"     /* q_sys_started_restricted / _blocked — the -u 1 and -b a process started with */
-#include "core/platform.h"   /* ray_env_flag — the RAY_FADV_DONTNEED read-once switch */
 #include "lang/eval.h"      /* ray_eval_get_restricted */
 #include "lang/env.h"       /* ray_fn_unary — the .fs.i.rmtree native */
 #include "lang/internal.h"  /* ray_fs_list_fn — the quarry's sorted directory listing */
@@ -311,13 +310,17 @@ ray_t* q_io_truncate(const char* path, int64_t len) {
     return bad ? q_err(QE_IO) : NULL;
 }
 
-/* RAY_FADV_DONTNEED=1: a read-once process (bulk ETL) drops each range it has
+/* RAY_FADV_DONTNEED: a read-once process (bulk ETL) drops each range it has
  * consumed from the page cache, so the cache does not fill with files no one
  * will read again — on WSL2 the guest never feels pressure to reclaim them.
- * Off by default: a file read twice is faster served from cache. */
+ * ON by default; RAY_FADV_DONTNEED=0 (or empty) turns it off for workloads
+ * that read the same files twice or share them with other processes. */
 static int io_fadv_drop(void) {
     static int v = -1;
-    if (v < 0) v = ray_env_flag("RAY_FADV_DONTNEED") ? 1 : 0;
+    if (v < 0) {
+        const char* e = getenv("RAY_FADV_DONTNEED");
+        v = !e || (*e && !(e[0] == '0' && e[1] == '\0'));
+    }
     return v;
 }
 

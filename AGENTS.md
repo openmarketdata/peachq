@@ -42,7 +42,8 @@ caller-heap pass 5 — see commit 77e1a85f.
 
 ## Env flags added by peachq (not upstream)
 
-- `RAY_FADV_DONTNEED=1` — `posix_fadvise(POSIX_FADV_DONTNEED)` each range read
+- `RAY_FADV_DONTNEED` — ON BY DEFAULT, `RAY_FADV_DONTNEED=0` disables.
+  `posix_fadvise(POSIX_FADV_DONTNEED)` each range read
   via io_local_read (read1/`1:`/read0 file transport) and q_io_read_fd
   (sequential handle reads), and — for spans >= 8MB — `sync_file_range`
   (WAIT_BEFORE|WRITE|WAIT_AFTER) + DONTNEED after each q_io_fwrite /
@@ -50,4 +51,5 @@ caller-heap pass 5 — see commit 77e1a85f.
   write-behind END). Read-once ETL inputs and write-once outputs stop
   filling the page cache; matters on WSL2 where the guest never feels
   reclaim pressure. Splayed-column reads (q_io_pread) are NOT covered —
-  those want cache.
+  those want cache. Set =0 when a workload re-reads files or shares them
+  across processes.
