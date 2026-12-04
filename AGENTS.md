@@ -44,6 +44,10 @@ caller-heap pass 5 — see commit 77e1a85f.
 
 - `RAY_FADV_DONTNEED=1` — `posix_fadvise(POSIX_FADV_DONTNEED)` each range read
   via io_local_read (read1/`1:`/read0 file transport) and q_io_read_fd
-  (sequential handle reads). Read-once ETL inputs stop filling the page
-  cache; matters on WSL2 where the guest never feels reclaim pressure.
-  Splayed-column reads (q_io_pread) are NOT covered — those want cache.
+  (sequential handle reads), and — for spans >= 8MB — `sync_file_range`
+  (WAIT_BEFORE|WRITE|WAIT_AFTER) + DONTNEED after each q_io_fwrite /
+  q_io_write_fd (dirty pages can't be evicted; same sequence as upstream's
+  write-behind END). Read-once ETL inputs and write-once outputs stop
+  filling the page cache; matters on WSL2 where the guest never feels
+  reclaim pressure. Splayed-column reads (q_io_pread) are NOT covered —
+  those want cache.
