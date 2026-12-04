@@ -54,6 +54,9 @@
 #ifndef O_BINARY
 #define O_BINARY 0          /* only Windows has a text mode to opt out of */
 #endif
+
+static int io_fadv_drop(void);
+static void io_fadv_flush_drop(int fd, int64_t off, int64_t len);
 #ifndef O_NONBLOCK
 #define O_NONBLOCK 0        /* Windows has no fifo to wait on */
 #endif
@@ -247,12 +250,15 @@ void q_io_mkdir_parents(const char* path, size_t n) {
 
 int q_io_fwrite(FILE* fp, const void* bytes, size_t n) {
     uint8_t buf[65536];
+    long start = io_fadv_drop() ? ftell(fp) : -1;
     for (size_t off = 0; off < n; ) {
         size_t c = n - off < sizeof buf ? n - off : sizeof buf;
         memcpy(buf, (const uint8_t*)bytes + off, c);
         if (fwrite(buf, 1, c, fp) != c) return -1;
         off += c;
     }
+    if (start >= 0 && fflush(fp) == 0)
+        io_fadv_flush_drop(fileno(fp), (int64_t)start, (int64_t)n);
     return 0;
 }
 
@@ -315,8 +321,31 @@ static int io_fadv_drop(void) {
     return v;
 }
 
+/* Written bytes are the same read-once problem in reverse: an ETL's output is
+ * never read back, but writeback leaves it as clean page cache.  Drop each
+ * span >= IO_FADV_WCHUNK once its write returns: a blocking writeback first
+ * (fadvise cannot evict dirty pages), then DONTNEED — upstream's write-behind
+ * END sequence, amortized per big write instead of a thread.  Smaller writes
+ * stay cached; the flag targets bulk, not byte streams.  Linux only. */
+#define IO_FADV_WCHUNK (8LL << 20)
+
+static void io_fadv_flush_drop(int fd, int64_t off, int64_t len) {
+#if defined(POSIX_FADV_DONTNEED) && defined(SYNC_FILE_RANGE_WRITE)
+    if (len >= IO_FADV_WCHUNK && io_fadv_drop()) {
+        (void)sync_file_range(fd, (off64_t)off, (off64_t)len,
+                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                              SYNC_FILE_RANGE_WAIT_AFTER);
+        (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)fd; (void)off; (void)len;
+#endif
+}
+
 int q_io_write_fd(int fd, const void* bytes, size_t n) {
     const char* p = (const char*)bytes;
+    off_t off = io_fadv_drop() ? lseek(fd, 0, SEEK_CUR) : -1;  /* a pipe: ESPIPE, skipped */
+    size_t total = n;
     while (n) {
         size_t  c = n < INT_MAX ? n : INT_MAX;
         ssize_t w = write(fd, p, c);
@@ -325,6 +354,7 @@ int q_io_write_fd(int fd, const void* bytes, size_t n) {
         p += w;
         n -= (size_t)w;
     }
+    if (off >= 0) io_fadv_flush_drop(fd, (int64_t)off, (int64_t)total);
     return 0;
 }
 
